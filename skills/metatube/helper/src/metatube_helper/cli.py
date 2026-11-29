@@ -15,7 +15,7 @@ from metatube_helper.discover import discover, to_jsonable
 from metatube_helper.episodes import EpisodeState, resolve, walker_entries
 from metatube_helper.manifest import Manifest, PlaylistRecord, load_manifest, save_manifest, sync_ids
 from metatube_helper.match import match_videos, parse_video_ref
-from metatube_helper.playlists import flag_items, lint_playlist, plan_adds
+from metatube_helper.playlists import episode_videos, flag_items, lint_playlist, plan_adds
 from metatube_helper.schema import lint
 from metatube_helper.sidecars import (
     LiveSidecarError,
@@ -423,7 +423,7 @@ def cmd_playlist(a: argparse.Namespace) -> int:
                 pl.added = []
                 save_manifest(Path(a.source), m)  # recorded before any add, so a failure can't orphan it
         items = playlist_items(pl.id, _profile()) if pl.id else []
-        plan = plan_adds(states, m, items)
+        plan = plan_adds(episode_videos(states), set(pl.added), items)
         if not a.execute:
             target = pl.id or "<new playlist id>"
             adds = [{"episode": e, "video_id": v, "position": p,

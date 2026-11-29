@@ -34,6 +34,11 @@ class Manifest:
     repo: str | None = None
     episodes: dict[str, EpisodeRecord] = field(default_factory=dict)
     playlist: PlaylistRecord | None = None
+    shorts_playlist: PlaylistRecord | None = None
+    extra: dict = field(default_factory=dict)  # top-level keys this version does not know: kept as they were
+
+
+_TOP = ("repo", "episodes", "playlist", "shorts_playlist")
 
 
 @dataclass
@@ -56,9 +61,12 @@ def load_manifest(folder: Path) -> Manifest:
     episodes = {
         str(k): EpisodeRecord(**_pick(EpisodeRecord, v or {})) for k, v in (raw.get("episodes") or {}).items()
     }
-    pl = raw.get("playlist")
+    pl, spl = raw.get("playlist"), raw.get("shorts_playlist")
     playlist = PlaylistRecord(**_pick(PlaylistRecord, pl)) if pl else None
-    return Manifest(repo=raw.get("repo"), episodes=episodes, playlist=playlist)
+    shorts_playlist = PlaylistRecord(**_pick(PlaylistRecord, spl)) if spl else None
+    extra = {k: v for k, v in raw.items() if k not in _TOP}
+    return Manifest(repo=raw.get("repo"), episodes=episodes, playlist=playlist, shorts_playlist=shorts_playlist,
+                    extra=extra)
 
 
 def save_manifest(folder: Path, m: Manifest) -> Path:
@@ -67,7 +75,9 @@ def save_manifest(folder: Path, m: Manifest) -> Path:
     yaml = YAML(typ="safe")
     yaml.default_flow_style = False
     yaml.allow_unicode = True
-    yaml.dump(dataclasses.asdict(m), buf)
+    doc = dataclasses.asdict(m)
+    extra = doc.pop("extra")
+    yaml.dump({**doc, **{k: v for k, v in extra.items() if k not in doc}}, buf)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(buf.getvalue(), encoding="utf-8", newline="\n")
     os.replace(tmp, path)
