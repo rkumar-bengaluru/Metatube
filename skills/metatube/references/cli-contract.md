@@ -95,6 +95,8 @@ says it's a different one) creates this series' own playlist anyway.
   Errors: `no Shorts playlist draft; run playlist-draft --shorts`; `create the series playlist first`; video ids
   that disagree. With no live Short: `{"adds": [], "create": null}`, exit 0. For both playlists the dry run's
   `create` carries `title`, `description` and `privacy` beside `argv`.
+- With `--execute` (either playlist), a video already in the playlist but not in `added` (an add that timed out
+  but went through, or one added by hand) is recorded in `added`, so it is not pending for ever.
 - `playlist-adopt SOURCE PLAYLIST_ID --shorts [--confirm]`: as `playlist-adopt`, on the Shorts playlist. Either
   form refuses the other playlist's id.
 - `walker-status` adds `shorts_playlist` (record or null), `shorts_playlist_suggested` (`{title, description,

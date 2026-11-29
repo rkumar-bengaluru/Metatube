@@ -497,6 +497,9 @@ def cmd_playlist(a: argparse.Namespace) -> int:
                 pl.added = []
                 save_manifest(Path(a.source), m)  # recorded before any add, so a failure can't orphan it
         items = playlist_items(pl.id, _profile()) if pl.id else []
+        if a.execute:  # already in it (an add that timed out but went through, or one added by hand): recorded
+            there = {i.video_id for i in items}
+            pl.added += [v for _, v in t.videos if v in there and v not in pl.added]
         plan = plan_adds(t.videos, set(pl.added), items)
         if not a.execute:
             target = pl.id or "<new playlist id>"

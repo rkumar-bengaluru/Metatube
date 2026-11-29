@@ -213,3 +213,16 @@ def test_playlist_adopt_refuses_the_other_playlists_id(tmp_path, capsys, monkeyp
     save_manifest(s, m)
     code, out = run(capsys, "playlist-adopt", str(s), "PLs", "--confirm")
     assert code == 1 and "Shorts playlist" in out["error"]
+
+
+def test_playlist_shorts_execute_records_shorts_already_in_it(tmp_path, capsys, monkeypatch):
+    # an add that timed out but went through (or a Short added by hand): it is in the playlist, not in `added`
+    s = _shorts_series(tmp_path, monkeypatch, shorts=_shorts_record(id="PLs", added=["shortep1n1a"]))
+    yt = _no_channel(monkeypatch)
+    there = [PlaylistItem(v, "s", i) for i, v in enumerate(["shortep1n1a", "shortep1n2a", "shortep2n1a"])]
+    monkeypatch.setattr(cli, "playlist_items", lambda pid, profile: there)
+    code, out = run(capsys, "playlist", str(s), "--shorts", "--execute")
+    assert code == 0 and out["adds"] == [] and yt.calls == []
+    assert load_manifest(s).shorts_playlist.added == ["shortep1n1a", "shortep1n2a", "shortep2n1a"]
+    _, status = run(capsys, "walker-status", str(s))
+    assert status["shorts_playlist_pending"] == []
