@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,15 @@ from metatube_helper.discover import discover, to_jsonable
 from metatube_helper.episodes import EpisodeState, resolve, walker_entries
 from metatube_helper.manifest import Manifest, PlaylistRecord, load_manifest, save_manifest, sync_ids
 from metatube_helper.match import match_videos, parse_video_ref
-from metatube_helper.playlists import episode_videos, flag_items, lint_playlist, plan_adds
+from metatube_helper.playlists import (
+    episode_videos,
+    flag_items,
+    lint_playlist,
+    live_shorts,
+    plan_adds,
+    same_title,
+    shorts_text,
+)
 from metatube_helper.schema import lint
 from metatube_helper.sidecars import (
     LiveSidecarError,
@@ -341,34 +350,70 @@ def _known_ids(m: Manifest, states: list[EpisodeState]) -> set[str]:
     return {s.video_id for s in states if s.video_id} | {r.video_id for r in m.episodes.values() if r.video_id}
 
 
+NO_SHORTS_DRAFT = "no Shorts playlist draft; run playlist-draft --shorts"
+
+
+@dataclass
+class _Target:
+    """The playlist a command works on: the series playlist, or with --shorts the Shorts playlist."""
+    attr: str  # the manifest field: "playlist" or "shorts_playlist"
+    videos: list[tuple[str, str]]  # (key, video_id) in playlist order
+    known: set[str]  # the video ids that belong in it
+    title_test: str | None  # flag_items' title test: the series title, or None (Shorts: by id only)
+    numbers: dict[str, int]  # a Short's key -> its number
+
+
+def _target(shorts: bool, src: WalkerSource, m: Manifest, states: list[EpisodeState]) -> _Target:
+    if shorts:
+        live = live_shorts(states)
+        return _Target("shorts_playlist", [(k, v) for k, _, v in live], {v for _, _, v in live}, None,
+                       {k: n for k, n, _ in live})
+    return _Target("playlist", episode_videos(states), _known_ids(m, states), src.title, {})
+
+
+def _with_number(entry: dict, t: _Target) -> dict:
+    n = t.numbers.get(entry["episode"])
+    return {**entry, "short_number": n} if n is not None else entry
+
+
 def cmd_playlist_draft(a: argparse.Namespace) -> int:
     src, m, code = _series_context(a)
     if src is None:
         return code
-    try:
-        raw = YAML(typ="safe").load(Path(a.draft).read_text(encoding="utf-8")) or {}
-    except (OSError, YAMLError) as exc:
-        return _error(f"cannot read draft {a.draft}: {exc}")
-    if not isinstance(raw, dict):
-        return _error(f"draft {a.draft} is not a mapping of title, description, privacy")
-    title, description, privacy = (str(raw.get(k) or "") for k in ("title", "description", "privacy"))
+    if a.shorts and m.playlist is None:
+        return _error("draft the series playlist first")
+    if a.draft is None and not a.shorts:
+        return _error("playlist-draft needs --from DRAFT")
+    if a.draft is None:
+        title, description, privacy = shorts_text(m.playlist)
+    else:
+        try:
+            raw = YAML(typ="safe").load(Path(a.draft).read_text(encoding="utf-8")) or {}
+        except (OSError, YAMLError) as exc:
+            return _error(f"cannot read draft {a.draft}: {exc}")
+        if not isinstance(raw, dict):
+            return _error(f"draft {a.draft} is not a mapping of title, description, privacy")
+        title, description, privacy = (str(raw.get(k) or "") for k in ("title", "description", "privacy"))
     errors = lint_playlist(title, description, privacy)
     if errors:
         return _emit({"errors": errors}, 1)
-    old = m.playlist
-    m.playlist = PlaylistRecord(title, description, privacy,
-                                id=old.id if old else None, added=list(old.added) if old else [])
+    if a.shorts and same_title(title, m.playlist.title):
+        return _error("the Shorts playlist's title is the series playlist's; give it its own")
+    attr = "shorts_playlist" if a.shorts else "playlist"
+    old = getattr(m, attr)
+    setattr(m, attr, PlaylistRecord(title, description, privacy,
+                                    id=old.id if old else None, added=list(old.added) if old else []))
     save_manifest(Path(a.source), m)
-    return _emit({"playlist": m.playlist, "written": True})
+    return _emit({attr: getattr(m, attr), "written": True})
 
 
-def _run_adds(playlist_id: str, plan: list[tuple[str, str, int]]) -> list[dict]:
+def _run_adds(playlist_id: str, plan: list[tuple[str, str, int]], t: _Target) -> list[dict]:
     """Run each add in order; stop at the first that exits non-zero or doesn't report `1 added, 0 failed`
     (later positions assume it worked). Unattempted adds have returncode None."""
     results, stopped = [], False
     for episode, video_id, position in plan:
         args = add_argv(playlist_id, video_id, position, execute=True)
-        entry = {"episode": episode, "video_id": video_id, "position": position}
+        entry = _with_number({"episode": episode, "video_id": video_id, "position": position}, t)
         if stopped:
             results.append({**entry, "argv": ["ytstudio", *args], "returncode": None, "stdout": "", "stderr": ""})
             continue
@@ -382,9 +427,11 @@ def cmd_playlist(a: argparse.Namespace) -> int:
     src, m, code = _series_context(a)
     if src is None:
         return code
-    pl = m.playlist
+    pl = m.shorts_playlist if a.shorts else m.playlist
     if pl is None:
-        return _error("no playlist draft; run generate")
+        return _error(NO_SHORTS_DRAFT if a.shorts else "no playlist draft; run generate")
+    if a.shorts and not (m.playlist and m.playlist.id):
+        return _error("create the series playlist first")
     states = resolve(src, m)
     disagreements = [{"episode": s.key, "message": s.message} for s in states if s.status == "disagreement"]
     if disagreements:
@@ -393,43 +440,47 @@ def cmd_playlist(a: argparse.Namespace) -> int:
     errors = lint_playlist(pl.title, pl.description, pl.privacy)
     if errors:
         return _emit({"errors": errors}, 1)
+    t = _target(a.shorts, src, m, states)
+    if a.shorts and not t.videos and not pl.id:  # no live Short: nothing to add, so no empty playlist either
+        return _emit({"playlist_id": None, "create": None, "adds": [], "executed": a.execute})
     try:
         create = None
         if not pl.id:
-            wanted = pl.title.strip().casefold()
-            same = [p for p in list_playlists(_profile()) if p.title.strip().casefold() == wanted]
+            same = [p for p in list_playlists(_profile()) if same_title(p.title, pl.title)]
             if same and not a.create_new:
-                known = _known_ids(m, states)
                 collision = []
                 for p in same:
                     its = playlist_items(p.id, _profile())
                     collision.append({"id": p.id, "title": p.title, "items": its,
-                                      "flagged": flag_items(its, known, src.title)})
+                                      "flagged": flag_items(its, t.known, t.title_test)})
                 return _emit({"collision": collision}, 1)
             args = create_playlist_argv(pl.title, pl.description, pl.privacy,
                                         load_config().defaults.get("default_language"), execute=a.execute)
+            text = {"title": pl.title, "description": pl.description, "privacy": pl.privacy}
             if not a.execute:
-                create = {"argv": ["ytstudio", *args]}
+                create = {"argv": ["ytstudio", *args], **text}
             else:
                 r = run_ytstudio(args, _profile())
-                create = {"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
+                create = {"argv": r.argv, **text, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
                 if r.returncode != 0:
                     return _emit({"error": "playlist create failed", **create}, 1)
                 try:
                     pl.id = parse_created_id(r.stdout)
                 except ValueError as exc:
+                    adopt = "playlist-adopt --shorts" if a.shorts else "playlist-adopt"
                     return _emit({"error": f"{exc}; the playlist may have been created: find it in Studio and "
-                                           "run playlist-adopt with its id", **create}, 1)
+                                           f"run {adopt} with its id", **create}, 1)
                 pl.added = []
                 save_manifest(Path(a.source), m)  # recorded before any add, so a failure can't orphan it
         items = playlist_items(pl.id, _profile()) if pl.id else []
-        plan = plan_adds(episode_videos(states), set(pl.added), items)
+        plan = plan_adds(t.videos, set(pl.added), items)
         if not a.execute:
             target = pl.id or "<new playlist id>"
-            adds = [{"episode": e, "video_id": v, "position": p,
-                     "argv": ["ytstudio", *add_argv(target, v, p, execute=False)]} for e, v, p in plan]
+            adds = [_with_number({"episode": e, "video_id": v, "position": p,
+                                  "argv": ["ytstudio", *add_argv(target, v, p, execute=False)]}, t)
+                    for e, v, p in plan]
             return _emit({"playlist_id": pl.id, "create": create, "adds": adds, "executed": False})
-        results = _run_adds(pl.id, plan)
+        results = _run_adds(pl.id, plan, t)
         present = {i.video_id for i in playlist_items(pl.id, _profile())} if results else set()
     except RuntimeError as exc:
         return _error(str(exc))
@@ -444,21 +495,24 @@ def cmd_playlist_adopt(a: argparse.Namespace) -> int:
     src, m, code = _series_context(a)
     if src is None:
         return code
-    pl = m.playlist
+    pl, other = (m.shorts_playlist, m.playlist) if a.shorts else (m.playlist, m.shorts_playlist)
     if pl is None:
-        return _error("no playlist draft; run generate")
+        return _error(NO_SHORTS_DRAFT if a.shorts else "no playlist draft; run generate")
+    if other is not None and other.id == a.playlist_id:
+        which = "the series playlist" if a.shorts else "the Shorts playlist"
+        return _error(f"{a.playlist_id} is {which}; refusing to adopt it as this one")
     if pl.id and pl.id != a.playlist_id:
         return _error(f"metatube.yaml already records playlist {pl.id}; refusing to replace it")
     states = resolve(src, m)
-    known = _known_ids(m, states)
+    t = _target(a.shorts, src, m, states)
     try:
         its = playlist_items(a.playlist_id, _profile())
     except RuntimeError as exc:
         return _error(str(exc))
-    flagged = flag_items(its, known, src.title)
+    flagged = flag_items(its, t.known, t.title_test)
     if a.confirm:
         pl.id = a.playlist_id
-        pl.added = [i.video_id for i in its if i.video_id in known]
+        pl.added = [i.video_id for i in its if i.video_id in t.known]
         save_manifest(Path(a.source), m)
     return _emit({"playlist_id": a.playlist_id, "items": its, "flagged": flagged, "adopted": a.confirm})
 
@@ -490,13 +544,16 @@ def _parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_walker_status)
     s = sub.add_parser("walker-sync"); s.add_argument("source"); s.set_defaults(fn=cmd_walker_sync)
     s = sub.add_parser("playlist-draft"); s.add_argument("source")
-    s.add_argument("--from", dest="draft", required=True); s.set_defaults(fn=cmd_playlist_draft)
+    s.add_argument("--from", dest="draft", default=None); s.add_argument("--shorts", action="store_true")
+    s.set_defaults(fn=cmd_playlist_draft)
     s = sub.add_parser("playlist"); s.add_argument("source"); s.add_argument("--execute", action="store_true")
     s.add_argument("--create-new", action="store_true",
                    help="the same-title playlist is a different one; create this series' own")
+    s.add_argument("--shorts", action="store_true", help="the series' Shorts playlist, not its episode playlist")
     s.set_defaults(fn=cmd_playlist)
     s = sub.add_parser("playlist-adopt"); s.add_argument("source"); s.add_argument("playlist_id")
-    s.add_argument("--confirm", action="store_true"); s.set_defaults(fn=cmd_playlist_adopt)
+    s.add_argument("--confirm", action="store_true"); s.add_argument("--shorts", action="store_true")
+    s.set_defaults(fn=cmd_playlist_adopt)
     s = sub.add_parser("secrets-present"); s.set_defaults(fn=cmd_secrets_present)
     return p
 

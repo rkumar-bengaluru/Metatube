@@ -107,7 +107,10 @@ def same_title(a: str, b: str) -> bool:
     return a.strip().casefold() == b.strip().casefold()
 
 
-def flag_items(items: list[PlaylistItem], known_ids: set[str], series_title: str) -> list[PlaylistItem]:
-    """Items to show the owner: not one of the series' video ids, or not carrying the series title."""
+def flag_items(items: list[PlaylistItem], known_ids: set[str], series_title: str | None) -> list[PlaylistItem]:
+    """Items to show the owner: not one of the series' video ids, or not carrying the series title (no title test
+    when `series_title` is None: a Short's title need not carry it)."""
+    if series_title is None:
+        return [i for i in items if i.video_id not in known_ids]
     wanted = series_title.casefold()
     return [i for i in items if i.video_id not in known_ids or wanted not in i.title.casefold()]
