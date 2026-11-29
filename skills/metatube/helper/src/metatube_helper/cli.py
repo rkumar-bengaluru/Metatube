@@ -223,9 +223,14 @@ def _walker_quota(a: argparse.Namespace, src: WalkerSource, m: Manifest, states:
     added = set(m.playlist.added) if m.playlist else set()
     adds = 0 if src.kind == "single" else len([s for s in eligible if not (s.video_id and s.video_id in added)])
     creates = 0 if src.kind == "single" or (m.playlist and m.playlist.id) else 1
+    # the Shorts playlist: its live Shorts are updated, never uploaded, so only an update counts it
+    s_adds = 0 if a.mode == "upload" or src.kind == "single" else len(_shorts_pending(m, states))
+    has_live = src.kind == "series" and a.mode != "upload" and bool(live_shorts(states))
+    s_creates = 1 if has_live and not (m.shorts_playlist and m.shorts_playlist.id) else 0
     kinds = {"uploads": len(eligible)} if a.mode == "upload" else {"updates": len(eligible) + shorts}
-    units = estimate_quota(**kinds, playlist_creates=creates, playlist_adds=adds)
+    units = estimate_quota(**kinds, playlist_creates=creates + s_creates, playlist_adds=adds + s_adds)
     return _emit({"count": len(eligible), "shorts": shorts, "playlist_creates": creates, "playlist_adds": adds,
+                  "shorts_playlist_creates": s_creates, "shorts_playlist_adds": s_adds,
                   "estimated_units": units, "daily_quota": ytstudio.DAILY_QUOTA,
                   "over_safe_daily": a.mode == "upload" and len(eligible) > SAFE_UPLOADS_PER_DAY})
 
@@ -319,7 +324,26 @@ def cmd_walker_status(a: argparse.Namespace) -> int:
     states = resolve(src, m)
     base = video_root(src, "_").parents[1] if src.kind == "series" else video_root(src, None)
     return _emit({"kind": src.kind, "title": src.title, "repo": src.repo_name, "video_root_base": base,
-                  "episodes": states, "playlist": m.playlist})
+                  "episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)})
+
+
+def _shorts_pending(m: Manifest, states: list[EpisodeState]) -> list[tuple[str, int, str]]:
+    """The live Shorts the Shorts playlist does not hold yet, in order (every live Short with no record)."""
+    added = set(m.shorts_playlist.added) if m.shorts_playlist else set()
+    return [(k, n, v) for k, n, v in live_shorts(states) if v not in added]
+
+
+def _shorts_status(src: WalkerSource, m: Manifest, states: list[EpisodeState]) -> dict:
+    """walker-status' Shorts playlist fields: the record, the text derived from the series playlist, what is left."""
+    if src.kind != "series":
+        return {"shorts_playlist": None, "shorts_playlist_suggested": None, "shorts_playlist_pending": []}
+    suggested = None
+    if m.playlist is not None:
+        title, description, privacy = shorts_text(m.playlist)
+        suggested = {"title": title, "description": description, "privacy": privacy}
+    return {"shorts_playlist": m.shorts_playlist, "shorts_playlist_suggested": suggested,
+            "shorts_playlist_pending": [{"key": k, "short_number": n, "video_id": v}
+                                        for k, n, v in _shorts_pending(m, states)]}
 
 
 def cmd_walker_sync(a: argparse.Namespace) -> int:

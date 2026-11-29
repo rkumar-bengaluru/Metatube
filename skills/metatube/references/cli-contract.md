@@ -81,3 +81,24 @@ says it's a different one) creates this series' own playlist anyway.
   there. `quotaExceeded` and an expired session exit non-zero. About 50 units per video.
 - Playlist ids may start with `-`: the helper passes `-- <playlist_id>` after the options, as for
   video ids. A `--video` value starting with `-` is taken as the option's value (checked with click).
+
+## The Shorts playlist (0.5.0)
+
+`metatube.yaml` may hold `shorts_playlist` (same fields as `playlist`: `title`, `description`, `privacy`, `id`,
+`added`). Top-level keys the helper does not know are kept when it saves the file.
+
+- `playlist-draft SOURCE --shorts [--from DRAFT]`: records the Shorts playlist; without `--from`, the text derived
+  from the series playlist (`<title> · Shorts`). Errors: `draft the series playlist first`; a title equal to the
+  series playlist's. Without `--shorts`, `--from` is required.
+- `playlist SOURCE --shorts [--execute] [--create-new]`: as `playlist`, on the live Shorts (a sidecar and a
+  `video_id`, in episode order then Short number), keyed `<episode>#short<n>`; each add carries `short_number`.
+  Errors: `no Shorts playlist draft; run playlist-draft --shorts`; `create the series playlist first`; video ids
+  that disagree. With no live Short: `{"adds": [], "create": null}`, exit 0. For both playlists the dry run's
+  `create` carries `title`, `description` and `privacy` beside `argv`.
+- `playlist-adopt SOURCE PLAYLIST_ID --shorts [--confirm]`: as `playlist-adopt`, on the Shorts playlist. Either
+  form refuses the other playlist's id.
+- `walker-status` adds `shorts_playlist` (record or null), `shorts_playlist_suggested` (`{title, description,
+  privacy}` or null) and `shorts_playlist_pending` (`[{key, short_number, video_id}]`: the live Shorts the Shorts
+  playlist does not hold, over every episode; empty means complete).
+- `quota` adds `shorts_playlist_creates` and `shorts_playlist_adds` (update mode only), counted in
+  `estimated_units`.

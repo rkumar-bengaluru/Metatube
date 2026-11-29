@@ -41,8 +41,8 @@ Subcommands: `discover FOLDER`, `lint PATH`, `write-sidecar SIDECAR --from DRAFT
 `update SIDECAR [--execute]`, `upload FOLDER [--execute] [--max N]`,
 `quota FOLDER --mode update|upload`, `config show`, `config set KEY VALUE`, `secrets-present`.
 For Walker sources: `walker-status SOURCE [--repo NAME]`, `walker-sync SOURCE`,
-`playlist-draft SOURCE --from DRAFT`, `playlist SOURCE [--execute] [--create-new]`,
-`playlist-adopt SOURCE PLAYLIST_ID [--confirm]`. `match` and `quota` also accept a Walker source.
+`playlist-draft SOURCE [--shorts] [--from DRAFT]`, `playlist SOURCE [--shorts] [--execute] [--create-new]`,
+`playlist-adopt SOURCE PLAYLIST_ID [--shorts] [--confirm]` (`--shorts`: the series' Shorts playlist). `match` and `quota` also accept a Walker source.
 
 Read-only subcommands run without a prompt. Writes and anything with `--execute` ask the user
 for permission each time; that prompt is part of the safety design, so don't ask the user to
@@ -71,7 +71,8 @@ Generate and publish take either kind of folder:
   `~/.walker/<repo>/series/<series name>/<episode>/video/<run id>/<series name>-<episode>.mp4`.
   The sidecar goes into that run folder, next to the video. MetaTube's own bookkeeping (repo name, video
   ids, playlist) goes in `metatube.yaml` in the source folder, never in a sidecar. A series gets one
-  playlist; a single Walker video gets none.
+  playlist for its episodes and, when it has Shorts on YouTube, a Shorts playlist; a single Walker video
+  gets none.
 
 `walker-status FOLDER` tells them apart: the error `not a Walker series or single-video folder` means a
 plain folder. Pointed at one episode of a series, it names the series folder to use instead. If the user
@@ -85,8 +86,10 @@ its top: ask for the source folder (the one with `series.yaml`).
 - Never change or remove an existing `video_id`; never upload a sidecar that has one.
 - `metatube.yaml` never overwrites a sidecar's `video_id`: the sidecar is the source of truth and
   `walker-sync` only copies ids from sidecars into the manifest. If they disagree, stop and show both.
-- One playlist per series. The id in `metatube.yaml` is the only playlist MetaTube adds to; a playlist on
-  the channel with the same title goes through `playlist-adopt` or `--create-new`, never a silent second one.
+- One playlist per series, and one Shorts playlist. The ids in `metatube.yaml` are the only playlists
+  MetaTube adds to; a playlist on the channel with the same title goes through `playlist-adopt` or
+  `--create-new`, never a silent second one. Episodes never go in the Shorts playlist, Shorts never in the
+  series playlist, and the two can't share a title or an id (the helper refuses).
 - Never apply metadata to a video whose match the user hasn't confirmed.
 - Never invent content: no source material → no draft. Chapters only from a transcript.
 - Never read, print, copy, move or commit OAuth client secrets or ytstudio token files. Only pass
@@ -221,10 +224,15 @@ First `walker-status FOLDER`. Not a Walker source → **Plain folder**; otherwis
    it's for, the repo link) and `privacy` (`defaults.privacy` from `config show`). If a playlist is
    already recorded, show it and leave it: MetaTube never changes a created playlist's title or
    description.
-6. **Review gate.** One block: every episode draft, then the playlist draft. Approve, edit or reject
+   **Shorts playlist.** When the series has Shorts and `walker-status` shows no `shorts_playlist`, show
+   `shorts_playlist_suggested` (title `<series playlist title> · Shorts`, its description and privacy,
+   derived from the series playlist; no drafting of your own). The user may edit it.
+6. **Review gate.** One block: every episode draft, then the playlist draft, then the Shorts playlist. Approve, edit or reject
    each. Write nothing before approval.
 7. For each approved episode: `write-sidecar <run folder>/<stem>.yaml --from <draft>` (the path is
-   `run.video` with `.yaml`); for each of its Shorts, that Short's `video` with `.yaml`. For the approved playlist: `playlist-draft SOURCE --from <draft>`.
+   `run.video` with `.yaml`); for each of its Shorts, that Short's `video` with `.yaml`. For the approved playlist: `playlist-draft SOURCE --from <draft>`; then, for the approved Shorts
+   playlist, `playlist-draft SOURCE --shorts` (as suggested) or `playlist-draft SOURCE --shorts --from
+   <draft>` (edited).
 8. Next step: `/metatube:publish SOURCE`.
 
 ## Workflow: publish
@@ -297,8 +305,8 @@ say yes to the metadata updates and the playlist together, once they've seen bot
 
 1. **Episodes.** Show the `walker-status` episode table (as in generate). Episodes that aren't `ready` or
    `live` are skipped, with the reason.
-2. **Quota.** `quota SOURCE --mode <mode>` → mention the estimate, including `playlist_creates` and
-   `playlist_adds` (50 units each). Upload mode with `over_safe_daily` → propose fewer episodes this run.
+2. **Quota.** `quota SOURCE --mode <mode>` → mention the estimate, including `playlist_creates`,
+   `playlist_adds`, `shorts_playlist_creates` and `shorts_playlist_adds` (50 units each). Upload mode with `over_safe_daily` → propose fewer episodes this run.
 3. **Mode update.**
    1. `match SOURCE` pairs episodes without a `video_id` with the channel's videos (Studio titles a hand
       upload from Walker's file name, e.g. `<series name>-<episode>`). Confirm each as for a plain folder,
@@ -331,6 +339,13 @@ say yes to the metadata updates and the playlist together, once they've seen bot
      in Studio, then `playlist-adopt` it.
    - MetaTube only adds episodes, in `series.yaml` order, and never adds one twice. It doesn't rename,
      reorder or remove anything; the user does that in Studio.
+   - **Shorts playlist**, once the series playlist exists (until then `playlist SOURCE --shorts` says
+     "create the series playlist first"). No `shorts_playlist` → generate step 5 first. Otherwise the same
+     steps with `--shorts` on every command: `playlist SOURCE --shorts` (dry run; `create` shows its title,
+     description and privacy; `adds` are `<episode>#short<n>` → position), a collision through
+     `playlist-adopt SOURCE <id> --shorts` or `--create-new`, and on yes `playlist SOURCE --shorts
+     --execute`. It adds the live Shorts in episode order, then by number, and never adds one the user
+     removed in Studio. A series with no Short on YouTube gets no Shorts playlist.
 6. **Report** per episode: updated or uploaded, in the playlist or not, and what still needs Studio
    (category, language, made-for-kids, visibility). Then the Studio steps MetaTube can't do, per video:
    - every Short's **Related video** set to its episode (Studio → the Short → Related video), the only link a
