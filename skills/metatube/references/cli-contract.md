@@ -108,8 +108,9 @@ says it's a different one) creates this series' own playlist anyway.
 ## Languages (0.6.0)
 
 Walker (since its languages change) renders a cut per language: `video/<lang>/<run id>/` beside the old flat
-`video/<run id>/`, which is English and never moved. The folder's name is the language (`en`, `hi`; `hi` is
-Hinglish, filed under Hindi). Walker names another language's cut `<stem>-<lang>.mp4` (its `.srt`, `.yaml` and Shorts
+`video/<run id>/`, which is English and never moved. The folder's name is the language (`en`, `hi`, `zh`; `hi` is
+Hinglish, filed under Hindi; `zh` is Simplified Chinese, whose YouTube code is `zh-Hans`: since 0.6.1 the playlist
+commands send `--language zh-Hans` and `write-sidecar` expects `zh-Hans` in a `video/zh/` sidecar). Walker names another language's cut `<stem>-<lang>.mp4` (its `.srt`, `.yaml` and Shorts
 `<stem>-<lang>-short.mp4`, `-short-2` ... follow); the helper takes that name first in a `video/<lang>/<run>/` folder
 and accepts the plain `<stem>.mp4` there (renders made before the suffix). English is always `<stem>`. Run ids are
 unique across languages. A

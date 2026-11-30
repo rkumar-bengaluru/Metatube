@@ -263,6 +263,16 @@ For `hi` (Hinglish; YouTube files it under Hindi):
   `titles.series`; for its Shorts playlist pass `--shorts --from <draft>` with Hinglish text (the suggestion is
   English).
 
+For `zh` (Chinese: Mandarin in Simplified characters), as for `hi` with these differences:
+- Its `notes` are `zh/<episode>/screenplay.md` and `zh/titles.yaml` beside the English `story.md`.
+- Write the title and description in Simplified Chinese, technical words and every identifier in English, in Latin
+  script (`Docker`, `API`, `walker render`); numbers in ASCII digits; never a different number, command or name from
+  the English cut. YouTube counts characters, so a Chinese title is short: keep the searchable English tool name in
+  it. Tags: Latin search words plus a few Chinese ones.
+- `default_language: zh-Hans` and `default_audio_language: zh-Hans` (YouTube's code; the folder and `--lang` stay
+  `zh`; `write-sidecar` warns when a sidecar in `video/zh/` says otherwise). The playlist is made in `zh-Hans` too.
+- Playlists under `languages.zh`, as Hinglish's under `languages.hi`.
+
 ## Workflow: publish
 
 Mode = `--mode` argument, else `mode` from `config show`.

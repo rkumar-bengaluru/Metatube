@@ -33,7 +33,7 @@ from metatube_helper.sidecars import (
     set_video_id,
     write_sidecar,
 )
-from metatube_helper.walker import LANG, WalkerSource, detect, languages, load_source, video_root
+from metatube_helper.walker import LANG, WalkerSource, detect, languages, load_source, video_root, youtube_language
 from metatube_helper.ytstudio import (
     PINNED_VERSION,
     SAFE_UPLOADS_PER_DAY,
@@ -180,8 +180,9 @@ def _lang_warnings(target: Path, data: dict) -> list[str]:
     lang = next((p.name for p in target.resolve().parents if p.parent.name == "video" and LANG.match(p.name)), None)
     if lang in (None, "en"):
         return []
-    return [f"{k} is {data.get(k)!r} but this is a {lang!r} render; set it to {lang!r}"
-            for k in ("default_language", "default_audio_language") if data.get(k) != lang]
+    want = youtube_language(lang)
+    return [f"{k} is {data.get(k)!r} but this is a {lang!r} render; set it to {want!r}"
+            for k in ("default_language", "default_audio_language") if data.get(k) != want]
 
 
 def cmd_update(a: argparse.Namespace) -> int:
@@ -470,7 +471,7 @@ def _run_adds(playlist_id: str, plan: list[tuple[str, str, int]], t: _Target) ->
 
 
 def _playlist_language(m: Manifest) -> str | None:
-    return load_config().defaults.get("default_language") if m.lang == "en" else m.lang
+    return load_config().defaults.get("default_language") if m.lang == "en" else youtube_language(m.lang)
 
 
 def cmd_playlist(a: argparse.Namespace) -> int:
