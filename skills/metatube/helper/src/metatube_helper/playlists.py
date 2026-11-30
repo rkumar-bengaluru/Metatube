@@ -1,7 +1,8 @@
-"""One YouTube playlist per Walker series, holding its live episodes in series order. Pure logic, no I/O."""
+"""A Walker series' playlists: one holding its live episodes in series order, and its Shorts playlist holding its
+live Shorts (episode order, then Walker's number). Pure logic, no I/O."""
 
 from metatube_helper.episodes import EpisodeState
-from metatube_helper.manifest import Manifest
+from metatube_helper.manifest import PlaylistRecord
 from metatube_helper.ytstudio import PlaylistItem
 
 PRIVACY = ("public", "private", "unlisted")
@@ -42,28 +43,74 @@ def insert_position(order: list[str], episode_video: str, items: list[PlaylistIt
     return last + 1
 
 
-def plan_adds(states: list[EpisodeState], m: Manifest, items: list[PlaylistItem]) -> list[tuple[str, str, int]]:
-    """(episode, video_id, position) for live episodes not yet in the playlist, in series order.
+def episode_videos(states: list[EpisodeState]) -> list[tuple[str, str]]:
+    """(episode, video_id) of the live episodes, in series order: what the series playlist holds."""
+    return [(s.key, s.video_id) for s in states if s.status in LIVE and s.video_id]
 
-    Each position counts the adds planned before it. Videos MetaTube already added (`added`) are not
-    added again even if they are gone from the playlist: the owner removed them in Studio.
+
+def live_shorts(states: list[EpisodeState]) -> list[tuple[str, int, str]]:
+    """(key, number, video_id) of every live Short: a sidecar and a video id (a `missing` one too: its file is gone,
+    the video is live), in episode order, then Walker's number. Keys are `<episode>#short<number>`."""
+    out = []
+    for s in states:
+        for x in sorted(s.shorts, key=lambda x: x.number):
+            if x.sidecar and x.video_id:
+                out.append((f"{s.key}#short{x.number}", x.number, x.video_id))
+    return out
+
+
+def pending(videos: list[tuple[str, str]], added: list[str]) -> list[tuple[str, str]]:
+    """The videos not yet added, in order."""
+    done = set(added)
+    return [(k, v) for k, v in videos if v not in done]
+
+
+def plan_adds(videos: list[tuple[str, str]], done: set[str], items: list[PlaylistItem]) -> list[tuple[str, str, int]]:
+    """(key, video_id, position) for `videos` (in playlist order) not yet in the playlist, in order.
+
+    Each position counts the adds planned before it. `done` holds what this playlist's record says MetaTube already
+    added: those are not added again even if they are gone from the playlist (the owner removed them in Studio).
     """
-    live = [s for s in states if s.status in LIVE and s.video_id]
-    order = [s.video_id for s in live]
-    done = {item.video_id for item in items} | set(m.playlist.added if m.playlist else [])
+    order = [v for _, v in videos]
+    done = {item.video_id for item in items} | set(done)
     current = list(items)
     plan = []
-    for s in live:
-        if s.video_id in done:
+    for key, video_id in videos:
+        if video_id in done:
             continue
-        pos = insert_position(order, s.video_id, current)
-        current.insert(pos, PlaylistItem(s.video_id, "", pos))
-        done.add(s.video_id)
-        plan.append((s.key, s.video_id, pos))
+        pos = insert_position(order, video_id, current)
+        current.insert(pos, PlaylistItem(video_id, "", pos))
+        done.add(video_id)
+        plan.append((key, video_id, pos))
     return plan
 
 
-def flag_items(items: list[PlaylistItem], known_ids: set[str], series_title: str) -> list[PlaylistItem]:
-    """Items to show the owner: not one of the series' video ids, or not carrying the series title."""
+SHORTS_SUFFIX = " · Shorts"
+
+
+def shorts_text(series: PlaylistRecord) -> tuple[str, str, str]:
+    """The Shorts playlist's title, description and privacy, derived from the series playlist."""
+    base = series.title.strip()
+    room = TITLE_MAX - len(SHORTS_SUFFIX)
+    if len(base) > room:
+        cut = base[: room - 1].rsplit(" ", 1)[0].rstrip() or base[: room - 1]
+        base = cut + "…"
+    title = base + SHORTS_SUFFIX
+    name = series.title.strip()
+    description = f'Short clips from {name}. The full episodes are in the playlist "{name}".'
+    if series.description.strip():
+        description += "\n\n" + series.description.strip()
+    return title, description[:DESCRIPTION_MAX], series.privacy
+
+
+def same_title(a: str, b: str) -> bool:
+    return a.strip().casefold() == b.strip().casefold()
+
+
+def flag_items(items: list[PlaylistItem], known_ids: set[str], series_title: str | None) -> list[PlaylistItem]:
+    """Items to show the owner: not one of the series' video ids, or not carrying the series title (no title test
+    when `series_title` is None: a Short's title need not carry it)."""
+    if series_title is None:
+        return [i for i in items if i.video_id not in known_ids]
     wanted = series_title.casefold()
     return [i for i in items if i.video_id not in known_ids or wanted not in i.title.casefold()]

@@ -207,7 +207,7 @@ What changes compared with a plain folder:
 | Sidecar written to | next to the video | the run folder, next to the video |
 | Bookkeeping | the sidecar only | plus `metatube.yaml` in the source folder (repo name, video ids, playlist) |
 | Titles | `Topic \| Series Name Ep. N` from file numbering | `Topic \| <series.title> Ep. N`, N = position in `series.yaml` |
-| Playlist | none | one per series (not for a single Walker video), episodes in `series.yaml` order |
+| Playlist | none | one per series (not for a single Walker video), episodes in `series.yaml` order; a Shorts playlist beside it, its live Shorts in episode order |
 
 MetaTube asks once for the repo name Walker uses under its home when the source folder doesn't show it
 (for example `--repo cube`) and remembers it. Episodes that aren't rendered yet are skipped.
@@ -281,6 +281,7 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
 - [ ] v1: setup, generate, publish (`update` + `upload` modes)
 - [ ] GitHub repo ingestion (clone + analyze code, docs, commit history)
 - [x] Walker series: one playlist per series, episodes added in order
+- [x] Walker series: a Shorts playlist per series, its Shorts added in order (0.5.0)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
 - [ ] Chrome-driven Cloud Console setup

@@ -62,3 +62,26 @@ def test_unknown_keys_ignored_on_load(tmp_path):
     assert m.repo == "o/r"
     assert m.episodes["ep1"] == EpisodeRecord(video_id="AAAAAAAAAAA")
     assert m.playlist == PlaylistRecord(title="T", description="D", privacy="public")
+
+
+def test_shorts_playlist_round_trip(tmp_path):
+    m = Manifest(repo="r", playlist=PlaylistRecord("S", "d", "public", id="PL1"),
+                 shorts_playlist=PlaylistRecord("S · Shorts", "e", "public", id="PL2", added=["BBBBBBBBBBB"]))
+    save_manifest(tmp_path, m)
+    assert load_manifest(tmp_path) == m
+
+
+def test_old_manifest_has_no_shorts_playlist(tmp_path):
+    (tmp_path / MANIFEST_NAME).write_text("repo: r\nplaylist: {title: S, description: d, privacy: public}\n",
+                                          encoding="utf-8")
+    assert load_manifest(tmp_path).shorts_playlist is None
+
+
+def test_unknown_top_level_keys_are_kept(tmp_path):
+    (tmp_path / MANIFEST_NAME).write_text("repo: r\nfuture:\n  a: 1\n", encoding="utf-8")
+    m = load_manifest(tmp_path)
+    m.repo = "r2"
+    save_manifest(tmp_path, m)
+    text = (tmp_path / MANIFEST_NAME).read_text(encoding="utf-8")
+    assert "future:" in text and "a: 1" in text and "extra" not in text
+    assert load_manifest(tmp_path).repo == "r2"
