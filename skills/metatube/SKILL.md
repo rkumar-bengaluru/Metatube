@@ -241,7 +241,8 @@ First `walker-status FOLDER`. Not a Walker source → **Plain folder**; otherwis
 
 Walker may render an episode once per language (`project.languages: [en, hi]` in `series.yaml` or
 `walker.yaml`): English runs in `video/<run id>/` (older) or `video/en/<run id>/`, Hinglish in
-`video/hi/<run id>/`, with the same file names. Each cut is its own YouTube video with its own sidecar in its own
+`video/hi/<run id>/`, named `<stem>-hi.mp4` (Shorts `<stem>-hi-short.mp4` …; an older Hinglish render may have
+the plain `<stem>.mp4`). Use the paths `walker-status` gives. Each cut is its own YouTube video with its own sidecar in its own
 run folder. `walker-status` lists English in `episodes` as always and every other language under
 `languages.<lang>` (`episodes`, `playlist`, `shorts_playlist`, `shorts_playlist_suggested`,
 `shorts_playlist_pending`); absent means English only. Do steps 2–7 once per language, with `--lang <lang>` on
@@ -352,9 +353,9 @@ say yes to the metadata updates and the playlist together, once they've seen bot
    `upload <run folder>` (dry run; never for a `live` episode), handle `possible_duplicates` as for a plain
    folder, and on yes `upload <run folder> --execute`. Then `walker-sync SOURCE`.
    For a source with other languages (`walker-status` shows `languages`), run steps 2–5 once per language,
-   adding `--lang <lang>` to `quota`, `match`, `walker-sync` and every playlist command. Both cuts share a file
-   name, so Studio's default title doesn't tell them apart: upload one language at a time and match that
-   language, and confirm each match by the video's length or language.
+   adding `--lang <lang>` to `quota`, `match`, `walker-sync` and every playlist command. A Hinglish cut's file
+   name ends `-hi` (Studio's default title shows it); an older one shares English's name, so upload one language
+   at a time, match that language, and confirm each match by the video's length or language.
 5. **Playlist (series only; skip it for a single Walker video).** No playlist draft → send the user to
    `/metatube:generate`. Otherwise `playlist SOURCE` (dry run): show `create` (title, description,
    privacy) if the playlist is new, and `adds` (episode → position).

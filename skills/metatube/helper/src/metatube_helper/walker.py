@@ -204,8 +204,9 @@ def find_runs(root: Path, stem: str, lang: str = "en") -> tuple[list[RunVideo], 
     cands: list[RunVideo] = []
     explainers: list[Path] = []
     for run in run_folders(root, lang):
-        if (run / f"{stem}.mp4").is_file():
-            cands.append(run_video(run, stem))
+        name = run_stem(run, stem, lang)
+        if (run / f"{name}.mp4").is_file():
+            cands.append(run_video(run, name))
         elif (run / "explainer.mp4").is_file():
             explainers.append(run)
     return cands, explainers
@@ -217,6 +218,17 @@ MAX_SHORTS = 5  # Walker's `project.shorts` cap
 def short_name(stem: str, number: int) -> str:
     """Walker's name for Short `number`: `<stem>-short`, then `<stem>-short-2` … `<stem>-short-5`."""
     return f"{stem}-short" if number == 1 else f"{stem}-short-{number}"
+
+
+def run_stem(run: Path, stem: str, lang: str = "en") -> str:
+    """The file stem in a run folder: Walker names another language's cut `<stem>-<lang>` (its Shorts
+    `<stem>-<lang>-short…`); a render made before that has the plain `<stem>` there, as English always does."""
+    if lang == "en":
+        return stem
+    named = f"{stem}-{lang}"
+    first = run / "shorts" / short_name(named, 1)  # shortcut: a run whose only suffixed file is Short 2+ reads as plain
+    found = [run / f"{named}.mp4", run / f"{named}.yaml", first.with_suffix(".mp4"), first.with_suffix(".yaml")]
+    return named if any(p.is_file() for p in found) else stem
 
 
 def _text(entry: dict, key: str) -> str | None:
@@ -249,7 +261,7 @@ def find_shorts(root: Path, stem: str, lang: str = "en") -> tuple[list[ShortVide
     """The Shorts Walker rendered beside one run, in Walker's order: the newest run with a Short on YouTube, else the
     newest run with a Short. And warnings: a newer render's Shorts left out, two renders with Shorts on YouTube, a
     Short on YouTube whose file is gone."""
-    by_run = [s for run in run_folders(root, lang) if (s := _run_shorts(run, stem))]
+    by_run = [s for run in run_folders(root, lang) if (s := _run_shorts(run, run_stem(run, stem, lang)))]
     live = [s for s in by_run if any(x.video_id for x in s)]
     pick = choose_run([s[0] for s in live]) or choose_run([s[0] for s in by_run])
     shorts = next((s for s in by_run if s[0] is pick), [])

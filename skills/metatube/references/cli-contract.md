@@ -109,7 +109,10 @@ says it's a different one) creates this series' own playlist anyway.
 
 Walker (since its languages change) renders a cut per language: `video/<lang>/<run id>/` beside the old flat
 `video/<run id>/`, which is English and never moved. The folder's name is the language (`en`, `hi`; `hi` is
-Hinglish, filed under Hindi); file names are the same in every language and run ids are unique across them. A
+Hinglish, filed under Hindi). Walker names another language's cut `<stem>-<lang>.mp4` (its `.srt`, `.yaml` and Shorts
+`<stem>-<lang>-short.mp4`, `-short-2` ... follow); the helper takes that name first in a `video/<lang>/<run>/` folder
+and accepts the plain `<stem>.mp4` there (renders made before the suffix). English is always `<stem>`. Run ids are
+unique across languages. A
 two-letter folder holding run folders is a language, never a run. The languages of a source are `en`, then
 `project.languages` and any language folder found under an episode's `video/`.
 

@@ -177,3 +177,30 @@ def test_episodes_as_folder_and_title_mappings(tmp_path, capsys, monkeypatch):
     assert code == 0 and [e["key"] for e in out["episodes"]] == ["ep1", "ep2"]
     assert out["episodes"][0]["status"] == "ready"
     assert run(capsys, "walker-status", str(s / "ep1"))[0] == 2  # an episode folder is still told apart
+
+
+def test_hindi_cut_named_with_lang_suffix(tmp_path, capsys, monkeypatch):
+    s, eps = _series(tmp_path, monkeypatch)
+    new = eps / "ep1" / "video" / "hi" / "20261201-090000"
+    write_p(new / "cube-gs-ep1-hi.mp4")
+    write_p(new / "cube-gs-ep1-hi.yaml", SIDECAR + "video_id: hhhhhhhhhhh\n")
+    write_p(new / "shorts" / "cube-gs-ep1-hi-short.mp4")
+    write_p(new / "shorts" / "cube-gs-ep1-hi-short-2.mp4")
+    _run(eps, "ep2", "hi", "20261130-072519")  # before Walker added the suffix: the plain stem
+    _run(eps, "ep2", "en", "20261130-072006")
+    _, out = run(capsys, "walker-status", str(s))
+    hi1, hi2 = out["languages"]["hi"]["episodes"]
+    assert (hi1["status"], hi1["video_id"]) == ("live", "hhhhhhhhhhh")
+    assert hi1["run"]["video"] == str(new / "cube-gs-ep1-hi.mp4")
+    assert hi1["run"]["sidecar"] == str(new / "cube-gs-ep1-hi.yaml")
+    assert [x["video"] for x in hi1["shorts"]] == [str(new / "shorts" / "cube-gs-ep1-hi-short.mp4"),
+                                                  str(new / "shorts" / "cube-gs-ep1-hi-short-2.mp4")]
+    assert hi2["run"]["video"].endswith("hi/20261130-072519/cube-gs-ep2.mp4")
+    assert out["episodes"][1]["run"]["video"].endswith("en/20261130-072006/cube-gs-ep2.mp4")
+
+
+def test_english_ignores_a_lang_suffixed_file(tmp_path, capsys, monkeypatch):
+    s, eps = _series(tmp_path, monkeypatch)
+    write_p(eps / "ep1" / "video" / "en" / "20261201-090000" / "cube-gs-ep1-en.mp4")
+    _, out = run(capsys, "walker-status", str(s))
+    assert out["episodes"][0]["status"] == "not_rendered"
