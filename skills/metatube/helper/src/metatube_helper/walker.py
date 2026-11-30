@@ -9,6 +9,7 @@ from typing import Any, Literal
 from ruamel.yaml import YAML
 
 RUN_ID = re.compile(r"^\d{8}-\d{6}$")
+LANG = re.compile(r"^[a-z]{2}$")  # Walker's language folders under video/: en, hi
 
 
 @dataclass
@@ -61,12 +62,22 @@ def _series_doc(path: Path) -> dict[str, Any] | None:
     return doc if _is_walker(doc) and isinstance(doc.get("series"), dict) else None
 
 
+def _episode_folders(doc: dict[str, Any]) -> list[str]:
+    """`series.yaml`'s episodes: a folder name, or `{folder, title}` as Walker allows."""
+    out = []
+    for e in doc.get("episodes") or []:
+        folder = e if isinstance(e, str) else e.get("folder") if isinstance(e, dict) else None
+        if isinstance(folder, str):
+            out.append(folder)
+    return out
+
+
 def detect(folder: Path) -> Literal["series", "single", "episode", "plain"]:
     if (folder / "series.yaml").is_file() and _series_doc(folder / "series.yaml"):
         return "series"
     if (folder / "walker.yaml").is_file():
         parent = _series_doc(folder.parent / "series.yaml") if (folder.parent / "series.yaml").is_file() else None
-        if parent and folder.name in (parent.get("episodes") or []):
+        if parent and folder.name in _episode_folders(parent):
             return "episode"
         if _is_walker(_read_yaml(folder / "walker.yaml")):
             return "single"
@@ -92,7 +103,7 @@ def load_source(folder: Path, repo_name: str | None = None) -> WalkerSource:
             folder=folder,
             title=str(series.get("title") or name),
             series_name=str(name),
-            episodes=[str(e) for e in doc.get("episodes") or []],
+            episodes=_episode_folders(doc),
             project=doc.get("project") or {},
             repo_name=repo,
         )
@@ -142,6 +153,32 @@ def video_root(src: WalkerSource, episode: str | None) -> Path:
     return home / "video"
 
 
+def _is_lang(p: Path) -> bool:
+    """A two-letter folder with run folders in it is a language (`video/<lang>/<run>/`), never a run."""
+    return bool(LANG.match(p.name)) and any(c.is_dir() for c in p.iterdir())
+
+
+def run_folders(root: Path, lang: str = "en") -> list[Path]:
+    """A language's run folders under `video/`, by run id: `<lang>/<run>/`, and for English also the flat `<run>/`
+    of a render made before Walker had languages (Walker never moves those)."""
+    if not root.is_dir():
+        return []
+    flat = [p for p in root.iterdir() if p.is_dir() and not _is_lang(p)] if lang == "en" else []
+    nested = [p for p in (root / lang).iterdir() if p.is_dir()] if (root / lang).is_dir() else []
+    return sorted(flat + nested, key=lambda p: p.name)
+
+
+def languages(src: WalkerSource) -> list[str]:
+    """English, then the other languages the source declares (`project.languages`) or has renders in."""
+    declared = [str(x) for x in src.project.get("languages") or [] if LANG.match(str(x))]
+    found: set[str] = set()
+    for key in src.episodes if src.kind == "series" else [None]:
+        root = video_root(src, key)
+        if root.is_dir():
+            found |= {p.name for p in root.iterdir() if p.is_dir() and _is_lang(p)}
+    return ["en"] + [x for x in dict.fromkeys(declared + sorted(found)) if x != "en"]
+
+
 def run_video(folder: Path, stem: str) -> RunVideo:
     """The RunVideo for `<folder>/<stem>.mp4`, with its srt, sidecar and sidecar video id."""
     video = folder / f"{stem}.mp4"
@@ -162,15 +199,14 @@ def run_video(folder: Path, stem: str) -> RunVideo:
     )
 
 
-def find_runs(root: Path, stem: str) -> tuple[list[RunVideo], list[Path]]:
-    """Run folders holding `<stem>.mp4`, and run folders holding only `explainer.mp4`."""
-    if not root.is_dir():
-        return [], []
+def find_runs(root: Path, stem: str, lang: str = "en") -> tuple[list[RunVideo], list[Path]]:
+    """A language's run folders holding `<stem>.mp4`, and those holding only `explainer.mp4`."""
     cands: list[RunVideo] = []
     explainers: list[Path] = []
-    for run in sorted(p for p in root.iterdir() if p.is_dir()):
-        if (run / f"{stem}.mp4").is_file():
-            cands.append(run_video(run, stem))
+    for run in run_folders(root, lang):
+        name = run_stem(run, stem, lang)
+        if (run / f"{name}.mp4").is_file():
+            cands.append(run_video(run, name))
         elif (run / "explainer.mp4").is_file():
             explainers.append(run)
     return cands, explainers
@@ -182,6 +218,17 @@ MAX_SHORTS = 5  # Walker's `project.shorts` cap
 def short_name(stem: str, number: int) -> str:
     """Walker's name for Short `number`: `<stem>-short`, then `<stem>-short-2` … `<stem>-short-5`."""
     return f"{stem}-short" if number == 1 else f"{stem}-short-{number}"
+
+
+def run_stem(run: Path, stem: str, lang: str = "en") -> str:
+    """The file stem in a run folder: Walker names another language's cut `<stem>-<lang>` (its Shorts
+    `<stem>-<lang>-short…`); a render made before that has the plain `<stem>` there, as English always does."""
+    if lang == "en":
+        return stem
+    named = f"{stem}-{lang}"
+    first = run / "shorts" / short_name(named, 1)  # shortcut: a run whose only suffixed file is Short 2+ reads as plain
+    found = [run / f"{named}.mp4", run / f"{named}.yaml", first.with_suffix(".mp4"), first.with_suffix(".yaml")]
+    return named if any(p.is_file() for p in found) else stem
 
 
 def _text(entry: dict, key: str) -> str | None:
@@ -210,13 +257,11 @@ def _run_shorts(run: Path, stem: str) -> list[ShortVideo]:
     return out
 
 
-def find_shorts(root: Path, stem: str) -> tuple[list[ShortVideo], list[str]]:
+def find_shorts(root: Path, stem: str, lang: str = "en") -> tuple[list[ShortVideo], list[str]]:
     """The Shorts Walker rendered beside one run, in Walker's order: the newest run with a Short on YouTube, else the
     newest run with a Short. And warnings: a newer render's Shorts left out, two renders with Shorts on YouTube, a
     Short on YouTube whose file is gone."""
-    if not root.is_dir():
-        return [], []
-    by_run = [s for run in sorted(p for p in root.iterdir() if p.is_dir()) if (s := _run_shorts(run, stem))]
+    by_run = [s for run in run_folders(root, lang) if (s := _run_shorts(run, run_stem(run, stem, lang)))]
     live = [s for s in by_run if any(x.video_id for x in s)]
     pick = choose_run([s[0] for s in live]) or choose_run([s[0] for s in by_run])
     shorts = next((s for s in by_run if s[0] is pick), [])

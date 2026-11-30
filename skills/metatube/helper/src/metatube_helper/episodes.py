@@ -44,11 +44,18 @@ class EpisodeState:
         return bool(usable)
 
 
-def _note_files(src: WalkerSource, key: str) -> list[Path]:
+def _note_files(src: WalkerSource, key: str, lang: str = "en") -> list[Path]:
     base = src.folder / key if src.kind == "series" else src.folder
-    names = [base / "story.md", base / "screenplay.md"]
+    # Walker keeps a language's words in `<lang>/<episode>/` (`<lang>/` for a single video); English may stay put
+    words = src.folder / lang / key if src.kind == "series" else src.folder / lang
+    play = words / "screenplay.md"
+    if lang == "en" and not play.is_file():
+        play = base / "screenplay.md"
+    names = [base / "story.md", play]
     if src.kind == "series":
         names.append(src.folder / "story.md")
+    if lang != "en":
+        names.append(src.folder / lang / "titles.yaml")
     return [p for p in names if p.is_file()]
 
 
@@ -87,19 +94,20 @@ def _decide(
     return "not_rendered", None, None, None, ""
 
 
-def resolve(src: WalkerSource, m: Manifest) -> list[EpisodeState]:
+def resolve(src: WalkerSource, m: Manifest, lang: str = "en") -> list[EpisodeState]:
+    """Every episode's state in one language (`m` is that language's record)."""
     keys = list(src.episodes) if src.kind == "series" else [SINGLE_KEY]
     states: list[EpisodeState] = []
     for position, key in enumerate(keys, start=1):
         rec = m.episodes.get(key) or EpisodeRecord()
         episode = key if src.kind == "series" else None
         root, stem = video_root(src, episode), expected_stem(src, episode)
-        cands, explainers = find_runs(root, stem)
+        cands, explainers = find_runs(root, stem, lang)
         pinned = next((f for f in explainers if rec.pin_run and f.name == rec.pin_run), None)
         if pinned:
             cands = cands + [run_video(pinned, "explainer")]
         status, run, newer, video_id, message = _decide(cands, explainers, rec)
-        notes = _note_files(src, key)
+        notes = _note_files(src, key, lang)
         transcript = run.srt if run else None
         thin = [p for p in notes + ([transcript] if transcript else []) if is_thin(p)]
         warnings = []
@@ -108,7 +116,7 @@ def resolve(src: WalkerSource, m: Manifest) -> list[EpisodeState]:
             warnings.append(
                 f"run ids not in Walker's YYYYMMDD-HHMMSS form: {', '.join(odd)}; chose by file time (best effort)"
             )
-        shorts, short_warnings = find_shorts(root, stem)
+        shorts, short_warnings = find_shorts(root, stem, lang)
         states.append(
             EpisodeState(key, position, status, run, newer, video_id, notes, transcript, thin, message,
                          warnings + short_warnings, shorts)

@@ -208,6 +208,7 @@ What changes compared with a plain folder:
 | Bookkeeping | the sidecar only | plus `metatube.yaml` in the source folder (repo name, video ids, playlist) |
 | Titles | `Topic \| Series Name Ep. N` from file numbering | `Topic \| <series.title> Ep. N`, N = position in `series.yaml` |
 | Playlist | none | one per series (not for a single Walker video), episodes in `series.yaml` order; a Shorts playlist beside it, its live Shorts in episode order |
+| Languages | one | one video per language Walker rendered (`video/<lang>/<run id>/`; an older `video/<run id>/` is English), each with its own sidecar and, for a series, its own playlist and Shorts playlist |
 
 MetaTube asks once for the repo name Walker uses under its home when the source folder doesn't show it
 (for example `--repo cube`) and remembers it. Episodes that aren't rendered yet are skipped.
@@ -217,6 +218,12 @@ Publish creates it once and adds episodes as they go live, each at its series po
 already has a playlist with the same title, for example one you made by hand, MetaTube shows what's in
 it and, on your yes, adopts it instead of creating a second one. After that it only adds episodes; it
 never renames, reorders or removes anything.
+
+**Languages.** When Walker renders a series in English and Hinglish (`project.languages: [en, hi]`), each
+cut is its own YouTube video. Generate drafts the Hinglish one in Walker's Hinglish (Devanagari, with technical words
+in Latin script) from `hi/<episode>/screenplay.md` and `hi/titles.yaml`, with its languages set to `hi`; publish works
+on one language at a time (`--lang hi`). The Hinglish cut gets its own playlist, recorded under `languages.hi` in
+`metatube.yaml`; English keeps the existing keys, so a folder with English only behaves exactly as before.
 
 See [`examples/walker-series/`](examples/walker-series/).
 
@@ -282,6 +289,7 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
 - [ ] GitHub repo ingestion (clone + analyze code, docs, commit history)
 - [x] Walker series: one playlist per series, episodes added in order
 - [x] Walker series: a Shorts playlist per series, its Shorts added in order (0.5.0)
+- [x] Walker languages: a video, sidecar and playlist per language (English and Hinglish) (0.6.0)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
 - [ ] Chrome-driven Cloud Console setup
