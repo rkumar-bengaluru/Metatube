@@ -9,7 +9,13 @@ from typing import Any, Literal
 from ruamel.yaml import YAML
 
 RUN_ID = re.compile(r"^\d{8}-\d{6}$")
-LANG = re.compile(r"^[a-z]{2}$")  # Walker's language folders under video/: en, hi
+LANG = re.compile(r"^[a-z]{2}$")  # Walker's language folders under video/: en, hi, zh
+_YOUTUBE = {"zh": "zh-Hans"}  # Walker's zh is Mandarin in Simplified characters; YouTube's code for it
+
+
+def youtube_language(lang: str) -> str:
+    """YouTube's language code for one of Walker's (its defaultLanguage, a playlist's --language)."""
+    return _YOUTUBE.get(lang, lang)
 
 
 @dataclass

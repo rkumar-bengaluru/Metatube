@@ -289,7 +289,7 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
 - [ ] GitHub repo ingestion (clone + analyze code, docs, commit history)
 - [x] Walker series: one playlist per series, episodes added in order
 - [x] Walker series: a Shorts playlist per series, its Shorts added in order (0.5.0)
-- [x] Walker languages: a video, sidecar and playlist per language (English and Hinglish) (0.6.0)
+- [x] Walker languages: a video, sidecar and playlist per language (English and Hinglish) (0.6.0); Chinese, filed as `zh-Hans` (0.6.1)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
 - [ ] Chrome-driven Cloud Console setup

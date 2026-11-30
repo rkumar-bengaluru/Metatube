@@ -163,6 +163,21 @@ def test_write_sidecar_warns_on_english_languages_in_a_hindi_run(tmp_path, capsy
     assert code == 0 and len([w for w in out["warnings"] if "'hi' render" in w]) == 1
 
 
+def test_a_chinese_run_wants_youtubes_simplified_chinese(tmp_path, capsys):
+    d = tmp_path / "video" / "zh" / "20261130-072519"
+    write_p(d / "x.mp4")
+    write(tmp_path, "draft.yaml", SIDECAR + "default_language: zh\ndefault_audio_language: zh-Hans\n")
+    code, out = run(capsys, "write-sidecar", str(d / "x.yaml"), "--from", str(tmp_path / "draft.yaml"))
+    assert code == 0
+    (warning,) = [w for w in out["warnings"] if "'zh' render" in w]
+    assert warning.startswith("default_language is 'zh'") and "'zh-Hans'" in warning
+
+
+def test_youtube_language_codes():
+    from metatube_helper.walker import youtube_language
+    assert [youtube_language(x) for x in ("en", "hi", "zh")] == ["en", "hi", "zh-Hans"]
+
+
 def test_lang_must_be_two_letters(tmp_path, capsys):
     with pytest.raises(SystemExit):
         cli.main(["walker-sync", str(tmp_path), "--lang", "../x"])
