@@ -104,3 +104,43 @@ says it's a different one) creates this series' own playlist anyway.
   playlist does not hold, over every episode; empty means complete).
 - `quota` adds `shorts_playlist_creates` and `shorts_playlist_adds` (update mode only), counted in
   `estimated_units`.
+
+## Languages (0.6.0)
+
+Walker (since its languages change) renders a cut per language: `video/<lang>/<run id>/` beside the old flat
+`video/<run id>/`, which is English and never moved. The folder's name is the language (`en`, `hi`; `hi` is
+Hinglish, filed under Hindi); file names are the same in every language and run ids are unique across them. A
+two-letter folder holding run folders is a language, never a run. The languages of a source are `en`, then
+`project.languages` and any language folder found under an episode's `video/`.
+
+- `walker-status SOURCE`: `episodes`, `playlist` and the `shorts_playlist*` fields are English, exactly as before
+  (an English run is the newest of the flat and the `en/` runs). With another language, one key is added:
+  `languages: {<lang>: {episodes, playlist, shorts_playlist, shorts_playlist_suggested, shorts_playlist_pending}}`,
+  each `episodes[]` entry shaped as English's (`key`, `status`, `run`, `shorts`, `video_id`, `notes`, ...), its
+  paths in `video/<lang>/`. English-only sources have no `languages` key. Example, abridged:
+
+  ```json
+  {"kind": "series", "episodes": [{"key": "ep1", "status": "live", "run": {"run_id": "20261126-155125", ...}}],
+   "playlist": {"id": "PLE3dxEjWKdh0", ...},
+   "languages": {"hi": {"episodes": [{"key": "ep1", "status": "ready",
+                                      "run": {"run_id": "20261130-072935",
+                                              "video": ".../ep1/video/hi/20261130-072935/<stem>.mp4", ...}}],
+                        "playlist": null, "shorts_playlist": null, ...}}}
+  ```
+
+  A consumer keyed on `episodes[].key` (Walker Studio) stays correct for English; to adopt the other languages it
+  reads `languages.<lang>.episodes` and keys its items by `(key, lang)`.
+- `--lang LANG` (default `en`, two lowercase letters) on `match`, `quota`, `walker-sync`, `playlist-draft`,
+  `playlist` and `playlist-adopt`: the command works on that language's runs and records. Without it, English, as
+  before.
+- `metatube.yaml`: English stays at the top level (`episodes`, `playlist`, `shorts_playlist`); another language's
+  records go under `languages.<lang>` with the same fields. `repo` is shared. Helpers before 0.6.0 keep the
+  `languages` key untouched (unknown top-level keys are kept).
+- Playlists: one per language (and a Shorts playlist per language). `playlist --lang hi` creates with
+  `--language hi`; English keeps `defaults.default_language`.
+- `set-video-id --source` refuses an id any cut of any language holds (`ep1 [hi]` names a Hinglish one).
+- `write-sidecar` warns when a sidecar in `video/<lang>/...` (not `en`) has `default_language` or
+  `default_audio_language` other than `<lang>`.
+- Notes: an English episode's screenplay is `en/<episode>/screenplay.md` when Walker moved it there, else
+  `<episode>/screenplay.md`; another language's are `<lang>/<episode>/screenplay.md` and `<lang>/titles.yaml`.
+- `series.yaml` episodes may be `{folder, title}` mappings (as Walker allows): the key is `folder`.

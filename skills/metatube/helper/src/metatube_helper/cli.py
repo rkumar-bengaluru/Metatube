@@ -33,7 +33,7 @@ from metatube_helper.sidecars import (
     set_video_id,
     write_sidecar,
 )
-from metatube_helper.walker import WalkerSource, detect, load_source, video_root
+from metatube_helper.walker import LANG, WalkerSource, detect, languages, load_source, video_root
 from metatube_helper.ytstudio import (
     PINNED_VERSION,
     SAFE_UPLOADS_PER_DAY,
@@ -100,7 +100,7 @@ def cmd_auth_check(a: argparse.Namespace) -> int:
 
 def cmd_match(a: argparse.Namespace) -> int:
     try:
-        walker = _walker_states(Path(a.folder))
+        walker = _walker_states(Path(a.folder), a.lang)
     except _SourceError as exc:
         return _error(str(exc), exc.code)
     videos = walker_entries(walker[2]) if walker else discover(Path(a.folder)).videos
@@ -116,15 +116,18 @@ def _source_holders(folder: Path, sidecar: Path, video_id: str) -> list[str]:
     walker = _walker_states(folder)
     if walker is None:
         raise _SourceError(f"not a Walker series or single-video folder: {folder}", 2)
-    _, m, states = walker
+    src = walker[0]
     holders = []
-    for st in states:
-        rec = m.episodes.get(st.key)
-        for rv, name in [(st.run, st.key)] + [(x, f"{st.key} (Short {x.number})") for x in st.shorts]:
-            if rv and rv.video.with_suffix(".yaml") == sidecar:
-                continue
-            if (rv and rv.video_id == video_id) or (rv is st.run and rec and rec.video_id == video_id):
-                holders.append(name)
+    for lang in languages(src):  # one video id belongs to one cut: never to an episode's English and Hinglish both
+        m = load_manifest(folder, lang)
+        tag = "" if lang == "en" else f" [{lang}]"
+        for st in resolve(src, m, lang):
+            rec = m.episodes.get(st.key)
+            for rv, name in [(st.run, st.key)] + [(x, f"{st.key} (Short {x.number})") for x in st.shorts]:
+                if rv and rv.video.with_suffix(".yaml") == sidecar:
+                    continue
+                if (rv and rv.video_id == video_id) or (rv is st.run and rec and rec.video_id == video_id):
+                    holders.append(name + tag)
     return holders
 
 
@@ -169,7 +172,16 @@ def cmd_write_sidecar(a: argparse.Namespace) -> int:
         write_sidecar(target, data)
     except (ValueError, LiveSidecarError) as exc:
         return _error(str(exc))
-    return _emit({"sidecar": str(target), "written": True, "warnings": result.warnings})
+    return _emit({"sidecar": str(target), "written": True, "warnings": result.warnings + _lang_warnings(target, data)})
+
+
+def _lang_warnings(target: Path, data: dict) -> list[str]:
+    """A sidecar in a Walker run of another language (`video/<lang>/<run>/`) whose languages are not that one."""
+    lang = next((p.name for p in target.resolve().parents if p.parent.name == "video" and LANG.match(p.name)), None)
+    if lang in (None, "en"):
+        return []
+    return [f"{k} is {data.get(k)!r} but this is a {lang!r} render; set it to {lang!r}"
+            for k in ("default_language", "default_audio_language") if data.get(k) != lang]
 
 
 def cmd_update(a: argparse.Namespace) -> int:
@@ -237,7 +249,7 @@ def _walker_quota(a: argparse.Namespace, src: WalkerSource, m: Manifest, states:
 
 def cmd_quota(a: argparse.Namespace) -> int:
     try:
-        walker = _walker_states(Path(a.folder))
+        walker = _walker_states(Path(a.folder), a.lang)
     except _SourceError as exc:
         return _error(str(exc), exc.code)
     if walker:
@@ -279,7 +291,7 @@ class _SourceError(Exception):
         self.code = code
 
 
-def _load_walker(folder: Path, repo: str | None = None) -> tuple[WalkerSource, Manifest]:
+def _load_walker(folder: Path, repo: str | None = None, lang: str = "en") -> tuple[WalkerSource, Manifest]:
     """Load a Walker series/single source and its manifest, or raise _SourceError."""
     if not folder.is_dir():
         raise _SourceError(f"not a folder: {folder}", 2)
@@ -288,7 +300,7 @@ def _load_walker(folder: Path, repo: str | None = None) -> tuple[WalkerSource, M
         raise _SourceError(f"this is an episode; point me at the series folder: {folder.parent}", 2)
     if kind == "plain":
         raise _SourceError(f"not a Walker series or single-video folder: {folder}", 2)
-    m = load_manifest(folder)
+    m = load_manifest(folder, lang)
     src = load_source(folder, repo)
     if repo and m.repo != repo:
         m.repo = repo
@@ -300,18 +312,18 @@ def _load_walker(folder: Path, repo: str | None = None) -> tuple[WalkerSource, M
     return src, m
 
 
-def _walker_states(folder: Path) -> tuple[WalkerSource, Manifest, list[EpisodeState]] | None:
-    """Resolve a Walker source for the v1 subcommands; None for a plain folder. Raises _SourceError."""
+def _walker_states(folder: Path, lang: str = "en") -> tuple[WalkerSource, Manifest, list[EpisodeState]] | None:
+    """Resolve a Walker source in one language for the v1 subcommands; None for a plain folder. Raises _SourceError."""
     if folder.is_dir() and detect(folder) == "plain":
         return None
-    src, m = _load_walker(folder)
-    return src, m, resolve(src, m)
+    src, m = _load_walker(folder, lang=lang)
+    return src, m, resolve(src, m, lang)
 
 
 def _walker_context(a: argparse.Namespace):
     """Returns (src, manifest, None) or (None, None, exit code)."""
     try:
-        src, m = _load_walker(Path(a.source), getattr(a, "repo", None))
+        src, m = _load_walker(Path(a.source), getattr(a, "repo", None), getattr(a, "lang", "en"))
     except _SourceError as exc:
         return None, None, _error(str(exc), exc.code)
     return src, m, None
@@ -323,8 +335,18 @@ def cmd_walker_status(a: argparse.Namespace) -> int:
         return code
     states = resolve(src, m)
     base = video_root(src, "_").parents[1] if src.kind == "series" else video_root(src, None)
-    return _emit({"kind": src.kind, "title": src.title, "repo": src.repo_name, "video_root_base": base,
-                  "episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)})
+    payload = {"kind": src.kind, "title": src.title, "repo": src.repo_name, "video_root_base": base,
+               "episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)}
+    others = languages(src)[1:]
+    if others:  # only then: an English-only source's answer is as it was before languages
+        payload["languages"] = {lang: _lang_status(src, load_manifest(Path(a.source), lang), lang) for lang in others}
+    return _emit(payload)
+
+
+def _lang_status(src: WalkerSource, m: Manifest, lang: str) -> dict:
+    """walker-status' fields for one language other than English: its episodes (each with its Shorts) and playlists."""
+    states = resolve(src, m, lang)
+    return {"episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)}
 
 
 def _shorts_pending(m: Manifest, states: list[EpisodeState]) -> list[tuple[str, int, str]]:
@@ -350,7 +372,7 @@ def cmd_walker_sync(a: argparse.Namespace) -> int:
     src, m, code = _walker_context(a)
     if src is None:
         return code
-    states = resolve(src, m)
+    states = resolve(src, m, m.lang)
     # a `disagreement` state that still has a run is the manifest-vs-sidecar clash; sync_ids reports it
     live = {s.key: (s.run.run_id, s.run.video_id) for s in states
             if s.status in ("live", "disagreement") and s.run and s.run.video_id}
@@ -447,6 +469,10 @@ def _run_adds(playlist_id: str, plan: list[tuple[str, str, int]], t: _Target) ->
     return results
 
 
+def _playlist_language(m: Manifest) -> str | None:
+    return load_config().defaults.get("default_language") if m.lang == "en" else m.lang
+
+
 def cmd_playlist(a: argparse.Namespace) -> int:
     src, m, code = _series_context(a)
     if src is None:
@@ -456,7 +482,7 @@ def cmd_playlist(a: argparse.Namespace) -> int:
         return _error(NO_SHORTS_DRAFT if a.shorts else "no playlist draft; run generate")
     if a.shorts and not (m.playlist and m.playlist.id):
         return _error("create the series playlist first")
-    states = resolve(src, m)
+    states = resolve(src, m, m.lang)
     disagreements = [{"episode": s.key, "message": s.message} for s in states if s.status == "disagreement"]
     if disagreements:
         return _emit({"error": "video ids disagree; run walker-sync and resolve them first",
@@ -479,7 +505,7 @@ def cmd_playlist(a: argparse.Namespace) -> int:
                                       "flagged": flag_items(its, t.known, t.title_test)})
                 return _emit({"collision": collision}, 1)
             args = create_playlist_argv(pl.title, pl.description, pl.privacy,
-                                        load_config().defaults.get("default_language"), execute=a.execute)
+                                        _playlist_language(m), execute=a.execute)
             text = {"title": pl.title, "description": pl.description, "privacy": pl.privacy}
             if not a.execute:
                 create = {"argv": ["ytstudio", *args], **text}
@@ -530,7 +556,7 @@ def cmd_playlist_adopt(a: argparse.Namespace) -> int:
         return _error(f"{a.playlist_id} is {which}; refusing to adopt it as this one")
     if pl.id and pl.id != a.playlist_id:
         return _error(f"metatube.yaml already records playlist {pl.id}; refusing to replace it")
-    states = resolve(src, m)
+    states = resolve(src, m, m.lang)
     t = _target(a.shorts, src, m, states)
     try:
         its = playlist_items(a.playlist_id, _profile())
@@ -544,6 +570,16 @@ def cmd_playlist_adopt(a: argparse.Namespace) -> int:
     return _emit({"playlist_id": a.playlist_id, "items": its, "flagged": flagged, "adopted": a.confirm})
 
 
+def _lang(value: str) -> str:
+    if not LANG.match(value):
+        raise argparse.ArgumentTypeError(f"a language is two lowercase letters (en, hi), not {value!r}")
+    return value
+
+
+def _lang_arg(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--lang", type=_lang, default="en", help="the language's cut: Walker's video/<lang>/ (default en)")
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="metatube-helper")
     sub = p.add_subparsers(dest="command", required=True)
@@ -552,7 +588,7 @@ def _parser() -> argparse.ArgumentParser:
     s = sub.add_parser("lint"); s.add_argument("path"); s.set_defaults(fn=cmd_lint)
     s = sub.add_parser("auth-check"); s.set_defaults(fn=cmd_auth_check)
     s = sub.add_parser("match"); s.add_argument("folder"); s.add_argument("--limit", type=int, default=50)
-    s.set_defaults(fn=cmd_match)
+    _lang_arg(s); s.set_defaults(fn=cmd_match)
     s = sub.add_parser("set-video-id"); s.add_argument("sidecar"); s.add_argument("ref")
     s.add_argument("--replace-deleted", action="store_true"); s.add_argument("--source", default=None)
     s.set_defaults(fn=cmd_set_video_id)
@@ -563,24 +599,24 @@ def _parser() -> argparse.ArgumentParser:
     s = sub.add_parser("upload"); s.add_argument("folder"); s.add_argument("--execute", action="store_true")
     s.add_argument("--max", type=int, default=None); s.set_defaults(fn=cmd_upload)
     s = sub.add_parser("quota"); s.add_argument("folder")
-    s.add_argument("--mode", choices=["update", "upload"], required=True); s.set_defaults(fn=cmd_quota)
+    s.add_argument("--mode", choices=["update", "upload"], required=True); _lang_arg(s); s.set_defaults(fn=cmd_quota)
     s = sub.add_parser("config"); cs = s.add_subparsers(dest="action", required=True)
     cs.add_parser("show").set_defaults(fn=cmd_config)
     c = cs.add_parser("set"); c.add_argument("key"); c.add_argument("value"); c.set_defaults(fn=cmd_config)
     s = sub.add_parser("walker-status"); s.add_argument("source"); s.add_argument("--repo", default=None)
     s.set_defaults(fn=cmd_walker_status)
-    s = sub.add_parser("walker-sync"); s.add_argument("source"); s.set_defaults(fn=cmd_walker_sync)
+    s = sub.add_parser("walker-sync"); s.add_argument("source"); _lang_arg(s); s.set_defaults(fn=cmd_walker_sync)
     s = sub.add_parser("playlist-draft"); s.add_argument("source")
     s.add_argument("--from", dest="draft", default=None); s.add_argument("--shorts", action="store_true")
-    s.set_defaults(fn=cmd_playlist_draft)
+    _lang_arg(s); s.set_defaults(fn=cmd_playlist_draft)
     s = sub.add_parser("playlist"); s.add_argument("source"); s.add_argument("--execute", action="store_true")
     s.add_argument("--create-new", action="store_true",
                    help="the same-title playlist is a different one; create this series' own")
     s.add_argument("--shorts", action="store_true", help="the series' Shorts playlist, not its episode playlist")
-    s.set_defaults(fn=cmd_playlist)
+    _lang_arg(s); s.set_defaults(fn=cmd_playlist)
     s = sub.add_parser("playlist-adopt"); s.add_argument("source"); s.add_argument("playlist_id")
     s.add_argument("--confirm", action="store_true"); s.add_argument("--shorts", action="store_true")
-    s.set_defaults(fn=cmd_playlist_adopt)
+    _lang_arg(s); s.set_defaults(fn=cmd_playlist_adopt)
     s = sub.add_parser("secrets-present"); s.set_defaults(fn=cmd_secrets_present)
     return p
 

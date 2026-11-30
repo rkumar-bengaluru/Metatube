@@ -43,6 +43,8 @@ Subcommands: `discover FOLDER`, `lint PATH`, `write-sidecar SIDECAR --from DRAFT
 For Walker sources: `walker-status SOURCE [--repo NAME]`, `walker-sync SOURCE`,
 `playlist-draft SOURCE [--shorts] [--from DRAFT]`, `playlist SOURCE [--shorts] [--execute] [--create-new]`,
 `playlist-adopt SOURCE PLAYLIST_ID [--shorts] [--confirm]` (`--shorts`: the series' Shorts playlist). `match` and `quota` also accept a Walker source.
+`match`, `quota`, `walker-sync` and the three playlist commands take `--lang LANG` (default `en`): they work on
+one language's cut (see **Languages** below); `walker-status` shows every language.
 
 Read-only subcommands run without a prompt. Writes and anything with `--execute` ask the user
 for permission each time; that prompt is part of the safety design, so don't ask the user to
@@ -235,6 +237,31 @@ First `walker-status FOLDER`. Not a Walker source → **Plain folder**; otherwis
    <draft>` (edited).
 8. Next step: `/metatube:publish SOURCE`.
 
+#### Languages
+
+Walker may render an episode once per language (`project.languages: [en, hi]` in `series.yaml` or
+`walker.yaml`): English runs in `video/<run id>/` (older) or `video/en/<run id>/`, Hinglish in
+`video/hi/<run id>/`, with the same file names. Each cut is its own YouTube video with its own sidecar in its own
+run folder. `walker-status` lists English in `episodes` as always and every other language under
+`languages.<lang>` (`episodes`, `playlist`, `shorts_playlist`, `shorts_playlist_suggested`,
+`shorts_playlist_pending`); absent means English only. Do steps 2–7 once per language, with `--lang <lang>` on
+`playlist-draft`.
+
+For `hi` (Hinglish; YouTube files it under Hindi):
+- Its `notes` are the episode `story.md` (English, for the facts), Walker's Hinglish screenplay
+  (`hi/<episode>/screenplay.md`) and `hi/titles.yaml` (`series`: the series title, `title.<episode>`: the
+  episode's searchable title). Base the title on `title.<episode>`: `<that title> | <titles.series> Ep. N`.
+- Write the title and description in Walker's Hinglish: Hindi in Devanagari, with technical words and every
+  identifier in English, in Latin script (`Docker`, `API`, `docker compose`, `curl`); numbers in ASCII digits;
+  never a different number, command or name from the English cut. Chapters come from the `hi` run's own `.srt`
+  (its length differs). Tags: Latin search words (as for English) plus a few Hinglish ones.
+- `default_language: hi` and `default_audio_language: hi` (`write-sidecar` warns when a sidecar in
+  `video/hi/` says otherwise).
+- Playlists: the Hinglish cut gets its own playlist (and Shorts playlist), recorded under `languages.hi` in
+  `metatube.yaml`; English keeps the top-level `playlist` and `shorts_playlist`. Draft its title from
+  `titles.series`; for its Shorts playlist pass `--shorts --from <draft>` with Hinglish text (the suggestion is
+  English).
+
 ## Workflow: publish
 
 Mode = `--mode` argument, else `mode` from `config show`.
@@ -324,6 +351,10 @@ say yes to the metadata updates and the playlist together, once they've seen bot
 4. **Mode upload.** Shorts are never uploaded by MetaTube; use update mode for them. Audit warning as in plain upload step 1. For each `ready` episode with a sidecar:
    `upload <run folder>` (dry run; never for a `live` episode), handle `possible_duplicates` as for a plain
    folder, and on yes `upload <run folder> --execute`. Then `walker-sync SOURCE`.
+   For a source with other languages (`walker-status` shows `languages`), run steps 2–5 once per language,
+   adding `--lang <lang>` to `quota`, `match`, `walker-sync` and every playlist command. Both cuts share a file
+   name, so Studio's default title doesn't tell them apart: upload one language at a time and match that
+   language, and confirm each match by the video's length or language.
 5. **Playlist (series only; skip it for a single Walker video).** No playlist draft → send the user to
    `/metatube:generate`. Otherwise `playlist SOURCE` (dry run): show `create` (title, description,
    privacy) if the playlist is new, and `adds` (episode → position).
