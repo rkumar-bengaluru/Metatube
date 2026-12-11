@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -154,10 +155,11 @@ def _source_holders(folder: Path, sidecar: Path, video_id: str) -> list[str]:
     return holders
 
 
-def _sidecar_ctx(path: Path):
-    """(key, StoreContext) for a sidecar path in store mode (a store is configured and the path is a Walker run's
-    sidecar under its home); (None, None) in file mode. Raises _SourceError when the store cannot be used."""
-    from metatube_helper.store.keys import key_from_path
+def _sidecar_ctx(path: Path, run_folder: bool = False):
+    """(key, StoreContext) for a sidecar path (or, with `run_folder`, a run folder) in store mode: a store is
+    configured and the path is a Walker run's under its home. (None, None) in file mode. Raises _SourceError when
+    the store cannot be used."""
+    from metatube_helper.store.keys import key_from_path, key_from_run_folder
     from metatube_helper.store.settings import configured
 
     try:
@@ -165,7 +167,7 @@ def _sidecar_ctx(path: Path):
             return None, None
     except StoreError as exc:
         raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
-    key = key_from_path(path)
+    key = key_from_run_folder(path) if run_folder else key_from_path(path)
     if key is None:
         return None, None
     if "sidecar" not in _CTX:
@@ -332,7 +334,49 @@ def _lang_warnings(target: Path, data: dict) -> list[str]:
             for k in ("default_language", "default_audio_language") if data.get(k) != want]
 
 
+def _channel_row(ctx, key, profile: str):
+    """(channel, sidecar, video_id) of the row of the profile's live channel. ChannelMismatch when only other
+    channels have rows for this video; StoreError when none has."""
+    from metatube_helper.channel import ChannelMismatch
+    from metatube_helper.store.source import channels_with_row, get_sidecar
+
+    live = live_channel(profile)
+    got = get_sidecar(ctx, key, live.channel_id)
+    if got is None:
+        others = channels_with_row(ctx, key)
+        if others:
+            raise ChannelMismatch(others[0], ctx.titles.get(others[0], others[0]), live, profile)
+        raise StoreError(f"no sidecar for this video on channel {live.channel_id}; "
+                         f"write-sidecar --channel {live.channel_id} first")
+    return live.channel_id, got[0], got[1]
+
+
+def _update_store(a: argparse.Namespace, key, ctx) -> int:
+    from metatube_helper.channel import ChannelMismatch
+
+    try:
+        channel, data, video_id = _channel_row(ctx, key, _profile())
+    except (ChannelMismatch, StoreError, RuntimeError) as exc:
+        return _error(str(exc))
+    if not video_id:
+        return _error("no video_id; run match first")
+    try:
+        args = update_argv(video_id, data, execute=a.execute)
+    except ValueError as exc:
+        return _error(str(exc))
+    r = run_ytstudio(args, _profile())
+    return _emit({"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
+                  "studio_url": f"https://studio.youtube.com/video/{video_id}/edit", "channel": channel},
+                 r.returncode)
+
+
 def cmd_update(a: argparse.Namespace) -> int:
+    try:
+        key, ctx = _sidecar_ctx(Path(a.sidecar))
+    except _SourceError as exc:
+        return _error(str(exc), exc.code)
+    if ctx is not None:
+        return _update_store(a, key, ctx)
     data = load_sidecar(Path(a.sidecar))
     video_id = data.get("video_id")
     if not video_id:
@@ -346,8 +390,82 @@ def cmd_update(a: argparse.Namespace) -> int:
                   "studio_url": f"https://studio.youtube.com/video/{video_id}/edit"}, r.returncode)
 
 
+def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
+    """Upload one run's cut through the store: the row of the profile's live channel is the sidecar. In place when the
+    run is here and its file mirrors that channel; else staged in a temporary folder. A new id is read back whatever
+    ytstudio's exit code, and kept in the cache when the store cannot take it."""
+    import tempfile
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from metatube_helper.channel import ChannelMismatch
+    from metatube_helper.store import source
+
+    profile = _profile()
+    try:
+        channel, sidecar, vid = _channel_row(ctx, key, profile)
+        stem, stored = source.run_video_file(ctx, key, folder)
+    except (ChannelMismatch, StoreError, RuntimeError) as exc:
+        return _error(str(exc))
+    video, target_yaml = folder / f"{stem}.mp4", folder / f"{stem}.yaml"
+    base = {"channel": channel, "video": str(video), "executed": a.execute}
+    if vid:
+        return _emit({**base, "skipped_live": True, "video_id": vid, "results": []})
+    mirror = _mirror_file(a, target_yaml, channel)
+    in_place = video.is_file() and mirror is not None
+    with ExitStack() as stack:
+        try:
+            if in_place:  # the file mirrors the row: as 0.6.1, ytstudio writes the new id into it
+                if source.file_video_id(target_yaml):
+                    return _error(f"{target_yaml} holds a video_id the store's row lacks; run store import first")
+                if not target_yaml.is_file() or source.sidecar_json(load_sidecar(target_yaml)) != sidecar:
+                    write_sidecar(target_yaml, sidecar)
+                upload = video
+            else:
+                into = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="metatube-upload-")))
+                upload = source.stage_upload(ctx, key, video, stored, sidecar, into)
+        except (StoreError, ValueError, OSError) as exc:
+            return _error(str(exc))
+        payload = {**base, "staged": not in_place, "upload": str(upload)}
+        if not a.execute:
+            payload.update(_possible_duplicates(SimpleNamespace(pending=[video])))
+        elif source.get_sidecar(ctx, key, channel)[1]:  # another process uploaded it meanwhile
+            return _emit({**payload, "skipped_live": True, "results": []})
+        staged_yaml = upload.with_suffix(".yaml")
+        new_id = None
+        try:
+            r = run_ytstudio(["videos", "upload", os.path.abspath(upload)] + (["--execute"] if a.execute else []),
+                             profile)
+            if a.execute and staged_yaml.is_file():
+                back = load_sidecar(staged_yaml)
+                new_id = str(back["video_id"]) if back.get("video_id") else None
+                if new_id:
+                    source.set_row_video_id(ctx, key, channel, new_id, file=mirror, sidecar=source.sidecar_json(back))
+        except BaseException as exc:  # Ctrl-C included: a new id must never be lost
+            kept = source.recover(staged_yaml)
+            if kept is None:
+                if isinstance(exc, Exception):
+                    return _error(str(exc))
+                raise
+            got = source.file_video_id(kept)
+            why = str(exc) if isinstance(exc, (StoreError, LiveSidecarError)) else type(exc).__name__
+            return _error(f"uploaded as {got}; the store was not updated ({why}); kept in {kept}; run set-video-id "
+                          f"{target_yaml} {got} --source {a.source or '<source>'}",
+                          130 if isinstance(exc, KeyboardInterrupt) else 1)
+    payload.update(results=[r], video_id=new_id, skipped_live=False)
+    if new_id:
+        payload.update(_export_after(ctx, _source_arg(a)))
+    return _emit(payload, r.returncode)
+
+
 def cmd_upload(a: argparse.Namespace) -> int:
     folder = Path(a.folder)
+    try:
+        key, ctx = _sidecar_ctx(folder, run_folder=True)
+    except _SourceError as exc:
+        return _error(str(exc), exc.code)
+    if ctx is not None:
+        return _upload_store(a, folder, key, ctx)
     before = {v.stem for v in discover(folder).videos if v.live}
     plan = plan_upload(discover(folder), a.max)
     results = ytstudio.run_upload(plan, execute=a.execute, profile=_profile())

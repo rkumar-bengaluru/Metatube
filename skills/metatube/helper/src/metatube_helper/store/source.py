@@ -316,7 +316,7 @@ def put_sidecar(ctx, key, channel: str, data, file: Path | None) -> None:
 
 
 def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | None = None,
-                     file: Path | None = None) -> None:
+                     file: Path | None = None, sidecar: dict | None = None) -> None:
     """Record the video id in the channel's row (which must exist). With `replace_old` (the caller checked the
     channel, and YouTube said the old video is gone), the trigger lets the id change and `uploaded_at` is dropped.
     The file (the mirror channel's, when the run folder is here) is updated after the row commits."""
@@ -330,7 +330,7 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
             if found is None:
                 raise StoreError(f"no sidecar for this video on channel {channel}; "
                                  f"write-sidecar --channel {channel} first")
-            body, row_id = dict(found[0]), found[1]
+            body, row_id = dict(sidecar if sidecar is not None else found[0]), found[1]
             if replace_old:
                 if row_id != replace_old:
                     raise LiveSidecarError(f"the store's row has video_id {row_id}, not {replace_old}")
@@ -343,9 +343,11 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
             if fid and fid not in (row_id, video_id):
                 raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
                                        f"{'has ' + row_id if row_id else 'has none'}; nothing was written")
-            if row_id != video_id or replace_old:  # the same id again: the row stands, the file is still repaired
-                cur.execute(f"UPDATE metatube.yt_video SET video_id = %s, sidecar = %s, sidecar_updated_at = now() "
-                            f"WHERE {_KEY_WHERE}", (video_id, Jsonb(body), *_key_params(channel, key)))
+            if row_id != video_id or replace_old or sidecar is not None:  # the same id again: the file is repaired
+                published = body.get("uploaded_at") if isinstance(body.get("uploaded_at"), str) else None
+                cur.execute(f"UPDATE metatube.yt_video SET video_id = %s, sidecar = %s, sidecar_updated_at = now(), "
+                            f"published_at = coalesce(%s::timestamptz, published_at) WHERE {_KEY_WHERE}",
+                            (video_id, Jsonb(body), published, *_key_params(channel, key)))
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
     if file is None:
@@ -393,3 +395,63 @@ def save_manifest_store(ctx, src: WalkerSource, m: Manifest, channel: str) -> No
                                  record.description, record.privacy, Jsonb(list(record.added))))
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
+
+
+def channels_with_row(ctx, key) -> list[str]:
+    """The channels that have a row for `key`."""
+    with ctx.store.snapshot() as cur:
+        cur.execute("SELECT channel_id FROM metatube.yt_video WHERE subject = %s AND series = %s AND episode = %s "
+                    "AND lang = %s AND run_id = %s AND short_number IS NOT DISTINCT FROM %s ORDER BY channel_id",
+                    (key.subject, key.series, key.episode, key.lang, key.run_id, key.short_number))
+        return [r[0] for r in cur.fetchall()]
+
+
+def run_video_file(ctx, key, folder: Path) -> tuple[str, walker_read.StoredFile | None]:
+    """(stem, stored video file) of a run: the store's cut when the run is stored, else the `.mp4` here."""
+    stored = next((r for r in walker_read.runs(ctx.store, key.subject, key.series, key.episode, key.lang)
+                   if r.key.run_id == key.run_id), None)
+    vf = stored.file("video") if stored else None
+    if vf is not None:
+        return Path(vf.rel_path).stem, vf
+    here = sorted(p for p in Path(folder).glob("*.mp4") if p.name != "explainer.mp4") if Path(folder).is_dir() else []
+    if here:
+        return here[0].stem, None
+    raise StoreError(f"run {key.run_id} has no video here or in the store")
+
+
+def stage_upload(ctx, key, video: Path, stored, sidecar: dict, into: Path) -> Path:
+    """Put a run's video and its sidecar (from the row) in `into` for an upload that must not touch the run folder:
+    the video copied when it is here, else downloaded from the store (never through the cache); its thumbnails
+    copied when the run folder is here. Returns the staged video."""
+    import shutil
+
+    from metatube_helper.store.blobs import download
+
+    into = Path(into)
+    dest = into / video.name
+    if video.is_file():
+        shutil.copy2(video, dest)
+    elif stored is not None:
+        download(ctx.blobs, stored, dest)
+    else:
+        raise StoreError(f"the video of run {key.run_id} is neither here nor in the store")
+    for ext in (".jpg", ".png"):
+        thumb = video.with_suffix(ext)
+        if thumb.is_file():
+            shutil.copy2(thumb, into / thumb.name)
+    write_sidecar(dest.with_suffix(".yaml"), sidecar)
+    return dest
+
+
+def recover(staged_yaml: Path) -> Path | None:
+    """Keep a staged sidecar that holds a video id in `<cache>/recovered/`, so a new id is never lost."""
+    import shutil
+
+    from metatube_helper.store.blobs import cache_dir
+
+    if not Path(staged_yaml).is_file() or not file_video_id(Path(staged_yaml)):
+        return None
+    dest = cache_dir() / "recovered" / Path(staged_yaml).name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(staged_yaml, dest)
+    return dest

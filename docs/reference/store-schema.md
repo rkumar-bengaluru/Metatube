@@ -177,7 +177,9 @@ The audience retention curve of a video, every fetch kept.
 The sidecar file `<stem>.yaml` beside a run's video or Short mirrors one channel's row. Walker may rely on this rule
 to prune a run folder that holds sidecar files: a sidecar file `<stem>.yaml` beside a run's video or Short is held in
 the store when `yt_video` has a row for that run and Short (any channel) whose `video_id` equals the file's and
-whose `sidecar` equals the file read as YAML.
+whose `sidecar` equals the file as MetaTube stores it: `sidecar_json(load_sidecar(file)) == yt_video.sidecar`. That
+is the file read as YAML with each date or timestamp written as ISO 8601 text, its UTC offset kept as written
+(`2026-12-11T10:00:00Z` stays `2026-12-11T10:00:00+00:00`, a bare date stays `2026-12-11`), and compared as JSON.
 
 ## What a reader may rely on, and what is MetaTube's own
 
