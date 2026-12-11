@@ -113,16 +113,19 @@ def test_import_execute_then_again_is_unchanged(env, capsys):
 
 def test_import_lints_each_sidecar(env, capsys):
     write_p(env.e2 / "cube-gs-ep2.yaml", 'category_id: "28"\n')  # no title
-    out = run(capsys, "store", "import", str(env.src), "--execute")[1]
+    before = (env.src / "metatube.yaml").read_bytes()
+    code, out = run(capsys, "store", "import", str(env.src), "--execute")
     bad = [i for i in out["items"] if i["key"] == f"myrepo/cube-gs/ep2/en/{R1}"]
     assert bad[0]["action"] == "conflict" and "title" in bad[0]["detail"]
-    assert ("UCa", "ep2", "en", R1, None) not in videos(env.db_url)
+    assert (code, out["executed"], out["conflicts"]) == (1, False, 1) and "export" not in out
+    assert videos(env.db_url) == {} and (env.src / "metatube.yaml").read_bytes() == before
 
 
 def test_import_conflict_when_file_differs_from_row(env, capsys):
     run(capsys, "store", "import", str(env.src), "--execute")
     write_p(env.e1 / "cube-gs-ep1.yaml", sidecar("A1xxxxxxxxx", "Edited"))
-    out = run(capsys, "store", "import", str(env.src), "--execute")[1]
+    code, out = run(capsys, "store", "import", str(env.src))
+    assert code == 1 and out["conflicts"] == 1  # the dry run exits 1 on a conflict too
     item = next(i for i in out["items"] if i["key"] == f"myrepo/cube-gs/ep1/en/{R1}" and "differs" in i["detail"])
     assert item["action"] == "conflict"
     assert videos(env.db_url)[("UCa", "ep1", "en", R1, None)][1]["title"] == "Café — intro"
@@ -139,7 +142,8 @@ def test_import_honours_channel_key(env, capsys, yt):
 
 def test_import_video_id_held_elsewhere_is_conflict(env, capsys):
     row(env.db_url, "UCa", "ep2", "en", R2, video_id="A1xxxxxxxxx")
-    out = run(capsys, "store", "import", str(env.src), "--execute")[1]
+    code, out = run(capsys, "store", "import", str(env.src), "--execute")
+    assert code == 1 and out["executed"] is False
     held = [i for i in out["items"] if i["key"] == f"myrepo/cube-gs/ep1/en/{R1}"]
     assert held and all(i["action"] == "conflict" for i in held) and "A1xxxxxxxxx" in held[0]["detail"]
     assert ("UCa", "ep1", "en", R1, None) not in videos(env.db_url)
@@ -247,6 +251,7 @@ def test_walker_sync_reports_stale_file(env, capsys):
 
 
 def test_pin_writes_yt_pin_and_exports(env, capsys):
+    run(capsys, "store", "import", str(env.src), "--execute")
     write_p(eps_home(env.src.parents[3]) / "ep2" / "video" / "en" / R2 / "cube-gs-ep2.mp4", "v")
     out = run(capsys, "walker-status", str(env.src))[1]
     assert next(e for e in out["episodes"] if e["key"] == "ep2")["run"]["run_id"] == R2
@@ -257,6 +262,84 @@ def test_pin_writes_yt_pin_and_exports(env, capsys):
     out = run(capsys, "walker-status", str(env.src))[1]
     assert next(e for e in out["episodes"] if e["key"] == "ep2")["run"]["run_id"] == R1
     assert run(capsys, "pin", str(env.src), "ep9", R1)[0] == 1
+    code, out = run(capsys, "pin", str(env.src), "ep2", "20260101-000000")
+    assert code == 1 and "no run 20260101-000000" in out["error"]
+
+
+# -- review C1, C2, I1 ----------------------------------------------------------------------------------------------
+
+def test_pin_and_draft_leave_unimported_file_untouched(env, capsys):
+    before = (env.src / "metatube.yaml").read_bytes()
+    code, out = run(capsys, "pin", str(env.src), "ep2", R1)
+    assert code == 0 and "store import" in out["export_error"] and "export" not in out
+    draft = write_p(env.src.parent / "draft.yaml", 'title: "cube-gs"\ndescription: "d"\nprivacy: public\n')
+    code, out = run(capsys, "playlist-draft", str(env.src), "--from", str(draft))
+    assert code == 0 and "store import" in out["export_error"]
+    assert (env.src / "metatube.yaml").read_bytes() == before
+    code, out = run(capsys, "store", "export", str(env.src))
+    assert code == 1 and "store import" in out["error"]
+    assert (env.src / "metatube.yaml").read_bytes() == before
+
+
+def test_import_merges_manifest_id_into_file_without_one(env, capsys):
+    m = load_manifest(env.src)
+    m.episodes["ep2"] = EpisodeRecord(run_id=R1, video_id="B2xxxxxxxxx")
+    save_manifest(env.src, m)
+    code, out = run(capsys, "store", "import", str(env.src), "--execute")
+    assert code == 0, [i for i in out["items"] if i["action"] == "conflict"]
+    merged = next(i for i in out["items"] if i["key"] == f"myrepo/cube-gs/ep2/en/{R1}" and i["action"] == "insert")
+    assert merged["detail"].endswith("id from metatube.yaml; the file lacks it")
+    vid, side = videos(env.db_url)[("UCa", "ep2", "en", R1, None)]
+    assert vid == "B2xxxxxxxxx" and side == {"title": "Café — intro", "category_id": "28", "video_id": "B2xxxxxxxxx"}
+    assert load_raw(env.src)["episodes"]["ep2"]["video_id"] == "B2xxxxxxxxx"
+
+
+def test_export_lists_every_id(env, capsys):
+    run(capsys, "store", "import", str(env.src), "--execute")
+    row(env.db_url, "UCa", "ep1", "en", R2, video_id="A2xxxxxxxxx", sidecar={"title": "t"})
+    run(capsys, "store", "export", str(env.src))
+    raw = load_raw(env.src)
+    assert raw["videos"]["en"]["ep1"] == [
+        {"run_id": R1, "short": None, "video_id": "A1xxxxxxxxx"},
+        {"run_id": R1, "short": 1, "video_id": "S1xxxxxxxxx"},
+        {"run_id": R2, "short": None, "video_id": "A2xxxxxxxxx"}]
+    assert raw["videos"]["hi"]["ep1"] == [{"run_id": R1, "short": None, "video_id": "H1xxxxxxxxx"}]
+    save_manifest(env.src, load_manifest(env.src))  # file mode keeps the block
+    assert load_raw(env.src)["videos"] == raw["videos"]
+
+
+def test_import_reads_videos_block(configured_store, tmp_path, capsys, yt):
+    save_config(Config(channel_id="UCa"))
+    s = source(tmp_path)
+    (s / "metatube.yaml").write_text(
+        "repo: myrepo\nepisodes: {ep1: {run_id: '%s', video_id: A2xxxxxxxxx}}\n"
+        "videos: {en: {ep1: [{run_id: '%s', short: null, video_id: A1xxxxxxxxx}, "
+        "{run_id: '%s', short: null, video_id: A2xxxxxxxxx}, {run_id: '%s', short: 2, video_id: S2xxxxxxxxx}]}}\n"
+        % (R2, R1, R2, R1), encoding="utf-8")
+    code, out = run(capsys, "store", "import", str(s), "--execute")
+    assert code == 0, out
+    got = {k: v[0] for k, v in videos(configured_store.db_url).items()}
+    assert got == {("UCa", "ep1", "en", R1, None): "A1xxxxxxxxx", ("UCa", "ep1", "en", R2, None): "A2xxxxxxxxx",
+                   ("UCa", "ep1", "en", R1, 2): "S2xxxxxxxxx"}
+
+
+def test_import_without_channel_uses_mirror_channel(env, capsys, yt):
+    yt["p2"] = ("UCb", "B")
+    code, out = run(capsys, "store", "import", str(env.src), "--profile", "p2")
+    assert code == 0 and {i["channel"] for i in out["items"]} == {"UCa"}
+
+
+def test_walker_sync_reports_unreadable_and_no_mirror(env, capsys):
+    run(capsys, "store", "import", str(env.src), "--execute")
+    write_p(env.e2 / "cube-gs-ep2.yaml", "title: [unclosed\n")
+    out = run(capsys, "walker-sync", str(env.src))[1]
+    assert "file_unreadable" in {d["kind"] for d in out["differences"]}
+    raw = load_raw(env.src)
+    raw.pop("channel")
+    YAML(typ="safe").dump(raw, env.src / "metatube.yaml")
+    save_config(Config())
+    out = run(capsys, "walker-sync", str(env.src))[1]
+    assert [d["kind"] for d in out["differences"]].count("no_mirror_channel") == 1
 
 
 def test_pin_needs_a_store(tmp_path, capsys):

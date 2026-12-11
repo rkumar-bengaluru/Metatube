@@ -162,14 +162,14 @@ def _sidecar_ctx(path: Path, run_folder: bool = False):
     from metatube_helper.store.keys import key_from_path, key_from_run_folder
     from metatube_helper.store.settings import configured
 
+    key = key_from_run_folder(path) if run_folder else key_from_path(path)
+    if key is None:  # not a Walker run's: file mode, whatever Walker's config says
+        return None, None
     try:
         if not configured():
             return None, None
     except StoreError as exc:
         raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
-    key = key_from_run_folder(path) if run_folder else key_from_path(path)
-    if key is None:
-        return None, None
     if "sidecar" not in _CTX:
         from metatube_helper.store.mode import open_context
 
@@ -190,9 +190,9 @@ def _mirror_file(a: argparse.Namespace, target: Path, channel: str) -> Path | No
     return target if channel == mirror and target.parent.is_dir() else None
 
 
-def _export_after(ctx, source: Path | None, src: WalkerSource | None = None) -> dict:
+def _export_after(ctx, source: Path | None, src: WalkerSource | None = None, **kw) -> dict:
     """After a change in store mode: export the source's metatube.yaml when the source is known. A failed export is
-    reported, never fatal: the store holds the change."""
+    reported, never fatal: the store holds the change (a file export did not write is left untouched)."""
     if source is None:
         return {"export": "skipped: pass --source"}
     from metatube_helper.store.transfer import export
@@ -202,7 +202,7 @@ def _export_after(ctx, source: Path | None, src: WalkerSource | None = None) -> 
             src = load_source(Path(source))
             if src.repo_name is None:
                 raise StoreError(f"repo name unknown for {source}")
-        return {"export": str(export(ctx, Path(source), src))}
+        return {"export": str(export(ctx, Path(source), src, **kw))}
     except (StoreError, OSError) as exc:
         return {"export_error": str(exc) if isinstance(exc, StoreError) else f"{type(exc).__name__}: {exc}"}
 
@@ -412,26 +412,44 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
     if vid:
         return _emit({**base, "skipped_live": True, "video_id": vid, "results": []})
     mirror = _mirror_file(a, target_yaml, channel)
-    in_place = video.is_file() and mirror is not None
+    in_place = video.is_file() and mirror is not None and target_yaml.is_file()
+    if in_place:  # the file mirrors the row: as 0.6.1, ytstudio writes the new id into it; never rewritten here
+        try:
+            here = load_sidecar(target_yaml)
+        except (OSError, YAMLError) as exc:
+            return _error(f"{target_yaml} cannot be read ({type(exc).__name__}); run write-sidecar")
+        if here.get("video_id"):
+            return _error(f"{target_yaml} holds a video_id the store's row lacks; run store import first")
+        if source.sidecar_json(here) != sidecar:
+            return _error(f"{target_yaml}: the file differs from its row; run write-sidecar or walker-sync")
+    warnings = ["--max does not apply in store mode: one run folder is one upload"] if a.max is not None else []
+    lock = f"metatube.upload {channel} {key.subject}/{key.series}/{key.episode}/{key.lang}/{key.run_id}"
     with ExitStack() as stack:
         try:
-            if in_place:  # the file mirrors the row: as 0.6.1, ytstudio writes the new id into it
-                if source.file_video_id(target_yaml):
-                    return _error(f"{target_yaml} holds a video_id the store's row lacks; run store import first")
-                if not target_yaml.is_file() or source.sidecar_json(load_sidecar(target_yaml)) != sidecar:
-                    write_sidecar(target_yaml, sidecar)
+            if in_place:
                 upload = video
             else:
                 into = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="metatube-upload-")))
                 upload = source.stage_upload(ctx, key, video, stored, sidecar, into)
         except (StoreError, ValueError, OSError) as exc:
             return _error(str(exc))
-        payload = {**base, "staged": not in_place, "upload": str(upload)}
+        payload = {**base, "staged": not in_place, "upload": str(upload), "warnings": warnings}
         if not a.execute:
             payload.update(_possible_duplicates(SimpleNamespace(pending=[video])))
-        elif source.get_sidecar(ctx, key, channel)[1]:  # another process uploaded it meanwhile
-            return _emit({**payload, "skipped_live": True, "results": []})
+        else:  # held from this re-read until the row is written: two uploads of one row never both run
+            try:
+                if not ctx.store.try_lock(lock):
+                    return _emit({**payload, "skipped_live": True, "busy": True, "results": []})
+                stack.callback(ctx.store.unlock, lock)
+                now = source.get_sidecar(ctx, key, channel)
+            except StoreError as exc:
+                return _error(str(exc))
+            if now is None:
+                return _error(f"the store no longer has this video's row on {channel}; run walker-status")
+            if now[1]:  # another process uploaded it meanwhile
+                return _emit({**payload, "skipped_live": True, "video_id": now[1], "results": []})
         staged_yaml = upload.with_suffix(".yaml")
+        original = staged_yaml.read_bytes() if staged_yaml.is_file() else None
         new_id = None
         try:
             r = run_ytstudio(["videos", "upload", os.path.abspath(upload)] + (["--execute"] if a.execute else []),
@@ -442,16 +460,22 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
                 if new_id:
                     source.set_row_video_id(ctx, key, channel, new_id, file=mirror, sidecar=source.sidecar_json(back))
         except BaseException as exc:  # Ctrl-C included: a new id must never be lost
-            kept = source.recover(staged_yaml)
+            kept = source.recover(staged_yaml, original)
             if kept is None:
                 if isinstance(exc, Exception):
                     return _error(str(exc))
                 raise
-            got = source.file_video_id(kept)
+            try:
+                got = source.file_video_id(kept)
+            except (OSError, ValueError, YAMLError):
+                got = None
             why = str(exc) if isinstance(exc, (StoreError, LiveSidecarError)) else type(exc).__name__
-            return _error(f"uploaded as {got}; the store was not updated ({why}); kept in {kept}; run set-video-id "
-                          f"{target_yaml} {got} --source {a.source or '<source>'}",
-                          130 if isinstance(exc, KeyboardInterrupt) else 1)
+            code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+            if got is None:
+                return _error(f"the upload may have happened ({why}); its sidecar is kept in {kept}; check Studio "
+                              f"before uploading again", code)
+            return _error(f"uploaded as {got}; recording it failed ({why}) and the store may hold it already; kept "
+                          f"in {kept}; run set-video-id {target_yaml} {got} --source {a.source or '<source>'}", code)
     payload.update(results=[r], video_id=new_id, skipped_live=False)
     if new_id:
         payload.update(_export_after(ctx, _source_arg(a)))
@@ -1049,19 +1073,23 @@ def _store_source(a: argparse.Namespace):
 
 
 def cmd_store_import(a: argparse.Namespace) -> int:
-    from metatube_helper.store.transfer import apply_import, plan_import
+    from metatube_helper.store.transfer import apply_import, import_channel, plan_import, read_file
 
     src, ctx, code = _store_source(a)
     if src is None:
         return code
+    folder = Path(a.source)
     try:
-        items = plan_import(ctx, Path(a.source), src, ctx.channel)
-        if not a.execute:
-            return _emit({"items": items, "executed": False})
+        top = import_channel(folder, read_file(folder), a.channel, ctx.channel)
+        items = plan_import(ctx, folder, src, top)
+        conflicts = sum(1 for i in items if i.action == "conflict")
+        if conflicts or not a.execute:  # all or nothing: a conflict imports nothing, so nothing is exported over
+            return _emit({"items": items, "executed": False, "conflicts": conflicts}, 1 if conflicts else 0)
         inserted = apply_import(ctx, items)
     except (StoreError, RuntimeError) as exc:
         return _error(str(exc))
-    return _emit({"items": items, "executed": True, "inserted": inserted, **_export_after(ctx, Path(a.source), src)})
+    return _emit({"items": items, "executed": True, "conflicts": 0, "inserted": inserted, "channel": top,
+                  **_export_after(ctx, folder, src, top=top, imported=True)})
 
 
 def cmd_store_export(a: argparse.Namespace) -> int:
@@ -1094,6 +1122,19 @@ def cmd_pin(a: argparse.Namespace) -> int:
         return _error(f"no episode {a.episode} in this series")
     if not RUN_ID.match(a.run_id):
         return _error(f"{a.run_id} is not a Walker run id (YYYYMMDD-HHMMSS)")
+    from metatube_helper.store import walker_read
+    from metatube_helper.walker import run_folders
+
+    episode = a.episode if src.kind == "series" else None
+    here = {p.name for p in run_folders(video_root(src, episode), a.lang)}
+    try:
+        stored = {r.key.run_id for r in walker_read.runs(ctx.store, str(src.repo_name),
+                                                         str(src.series_name) if src.kind == "series" else "",
+                                                         episode or "", a.lang)}
+    except StoreError as exc:
+        return _error(str(exc))
+    if a.run_id not in here | stored:
+        return _error(f"no run {a.run_id} of {key} ({a.lang}) here or in the store")
     rec = m.episodes.setdefault(key, EpisodeRecord())
     rec.pin_run = a.run_id
     try:

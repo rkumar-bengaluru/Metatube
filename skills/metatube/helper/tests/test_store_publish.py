@@ -137,6 +137,7 @@ def test_upload_dry_run_runs_no_execute(env, capsys):
 def test_upload_present_mirror_run_uploads_in_place(env, capsys):
     write_p(env.run_dir / "cube-gs-ep1.mp4", "v")
     write_p(env.run_dir / "cube-gs-ep1.jpg", "thumb")
+    write_p(env.target, 'title: New title\ncategory_id: "28"\n')
     row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
     code, out = run(capsys, "upload", str(env.run_dir), "--execute")
     assert code == 0 and out["staged"] is False
@@ -186,6 +187,7 @@ def test_upload_db_failure_keeps_id(env, capsys, monkeypatch, tmp_path):
     code, out = run(capsys, "upload", str(env.run_dir), "--execute", "--source", str(env.src))
     kept = tmp_path / "_cache" / "recovered" / "cube-gs-ep1.yaml"
     assert code == 1 and "NEWIDxxxxxx" in out["error"] and kept.is_file()
+    assert "the store may hold it already" in out["error"]
     assert f"set-video-id {env.target} NEWIDxxxxxx --source {env.src}" in out["error"]
     assert load_sidecar(kept)["video_id"] == "NEWIDxxxxxx" and row_of(env)[0] is None
 
@@ -235,3 +237,65 @@ def test_file_mode_update_and_upload_unchanged(tmp_path, capsys, studio, walker_
     assert code == 0 and "channel" not in out
     code, out = run(capsys, "upload", str(plain))
     assert code == 0 and set(out) == {"plan", "results", "now_live", "audit_passed", "possible_duplicates"}
+
+
+def test_upload_in_place_refuses_file_that_differs(env, capsys):
+    write_p(env.run_dir / "cube-gs-ep1.mp4", "v")
+    write_p(env.target, 'title: Old title\ncategory_id: "28"\n')
+    before = env.target.read_bytes()
+    for argv in (["upload", str(env.run_dir)], ["upload", str(env.run_dir), "--execute"]):
+        row_exists = row_of(env)
+        if row_exists is None:
+            row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+        code, out = run(capsys, *argv)
+        assert code == 1 and "the file differs from its row; run write-sidecar or walker-sync" in out["error"]
+    assert env.target.read_bytes() == before and env.studio.calls == []
+
+
+def test_upload_busy_row_is_skipped(env, capsys):
+    stored(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+    lock = f"metatube.upload UCa myrepo/cube-gs/ep1/en/{R1}"
+    with psycopg.connect(env.db_url, autocommit=True) as other:
+        other.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock,))
+        code, out = run(capsys, "upload", str(env.run_dir), "--execute")
+    assert code == 0 and out["skipped_live"] is True and out["busy"] is True and env.studio.calls == []
+    code, out = run(capsys, "upload", str(env.run_dir), "--execute")  # the lock is let go after an upload
+    assert code == 0 and out["video_id"] == "NEWIDxxxxxx"
+    with psycopg.connect(env.db_url, autocommit=True) as other:
+        assert other.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (lock,)).fetchone()[0] is True
+
+
+def test_upload_max_is_a_warning(env, capsys):
+    stored(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+    code, out = run(capsys, "upload", str(env.run_dir), "--max", "3")
+    assert code == 0 and out["warnings"] == ["--max does not apply in store mode: one run folder is one upload"]
+
+
+def test_upload_half_written_sidecar_is_kept(env, capsys, monkeypatch, tmp_path):
+    stored(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+
+    def half(args, profile=None):
+        Path(args[2]).with_suffix(".yaml").write_text("title: [half", encoding="utf-8")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_ytstudio", half)
+    code, out = run(capsys, "upload", str(env.run_dir), "--execute")
+    kept = tmp_path / "_cache" / "recovered" / "cube-gs-ep1.yaml"
+    assert code == 130 and kept.read_text(encoding="utf-8") == "title: [half"
+    assert "the upload may have happened" in out["error"] and str(kept) in out["error"]
+
+
+def test_upload_unchanged_staged_sidecar_not_kept(env, capsys, monkeypatch, tmp_path):
+    stored(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+
+    def fails(args, profile=None):
+        raise RuntimeError("ytstudio is not installed")
+
+    monkeypatch.setattr(cli, "run_ytstudio", fails)
+    code, out = run(capsys, "upload", str(env.run_dir), "--execute")
+    assert code == 1 and out["error"] == "ytstudio is not installed"
+    assert not (tmp_path / "_cache" / "recovered").exists()

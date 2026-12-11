@@ -153,6 +153,17 @@ class PgStore:
             with conn.cursor() as cur:
                 yield cur
 
+    def try_lock(self, name: str) -> bool:
+        """A session advisory lock on `name` (held until `unlock` or the connection closes); False when taken."""
+        return bool(self._read(lambda c: c.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (name,)).fetchone()[0]))
+
+    def unlock(self, name: str) -> None:
+        """Let go of `try_lock`'s lock; quiet when the connection is gone (Postgres let go of it then)."""
+        try:
+            self._read(lambda c: c.execute("SELECT pg_advisory_unlock(hashtext(%s))", (name,)))
+        except StoreError:
+            pass
+
     # -- versions and migrations ------------------------------------------------------------------------------
 
     @staticmethod

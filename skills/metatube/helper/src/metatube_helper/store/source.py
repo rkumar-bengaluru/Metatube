@@ -443,15 +443,25 @@ def stage_upload(ctx, key, video: Path, stored, sidecar: dict, into: Path) -> Pa
     return dest
 
 
-def recover(staged_yaml: Path) -> Path | None:
-    """Keep a staged sidecar that holds a video id in `<cache>/recovered/`, so a new id is never lost."""
+def recover(staged_yaml: Path, original: bytes | None = None) -> Path | None:
+    """Keep the sidecar ytstudio may have written to in `<cache>/recovered/` when it changed from what was staged
+    (`original`) or cannot be read: a new id is never lost, even half-written."""
     import shutil
 
     from metatube_helper.store.blobs import cache_dir
 
-    if not Path(staged_yaml).is_file() or not file_video_id(Path(staged_yaml)):
+    path = Path(staged_yaml)
+    if not path.is_file():
         return None
-    dest = cache_dir() / "recovered" / Path(staged_yaml).name
+    data = path.read_bytes()
+    try:
+        load_sidecar(path)
+        readable = True
+    except (OSError, ValueError, YAMLError):
+        readable = False
+    if readable and data == original and not file_video_id(path):
+        return None
+    dest = cache_dir() / "recovered" / path.name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(staged_yaml, dest)
+    shutil.copy2(path, dest)
     return dest

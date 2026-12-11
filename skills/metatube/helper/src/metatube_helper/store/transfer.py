@@ -104,19 +104,60 @@ def _same_place(a: tuple, b: tuple) -> bool:
     return a[:5] == b[:5] and a[6] == b[6]
 
 
+def import_channel(folder: Path, raw: dict, explicit: str | None, fallback: str) -> str:
+    """The channel the top level of a source's records belongs to: the file's `channel:`; else `--channel`; else the
+    mirror channel (MetaTube's configured channel); else the command's."""
+    return str(raw.get("channel") or explicit or mirror_channel(Path(folder)) or fallback)
+
+
+def _manifest_ids(src: WalkerSource, raw: dict, top: str) -> list[tuple[tuple, str, str]]:
+    """(place, video_id, where) of every video id the file records: `episodes`, `shorts` and `videos`, per channel."""
+    subject, series = _owner(src)
+    out: list[tuple[tuple, str, str]] = []
+    blocks = [(top, raw, "")] + [(str(c), b, f"channels.{c}.") for c, b in
+                                 sorted((raw.get("channels") or {}).items()) if isinstance(b, dict)]
+    for ch, block, prefix in blocks:
+        parts = [("en", block, "")] + [(str(lg), p or {}, f"languages.{lg}.")
+                                       for lg, p in sorted((block.get("languages") or {}).items())]
+        for lang, part, where in parts:
+            for epkey, rec in sorted((part.get("episodes") or {}).items()):
+                rec = rec or {}
+                if rec.get("video_id"):
+                    place = (ch, subject, series, _episode(src, str(epkey)), lang, str(rec.get("run_id") or ""), None)
+                    out.append((place, str(rec["video_id"]), f"{MANIFEST_NAME}: {prefix}{where}episodes.{epkey}"))
+        for lang, eps in sorted((block.get("shorts") or {}).items()):
+            for epkey, numbers in sorted((eps or {}).items()):
+                for n, vid in sorted((numbers or {}).items()):
+                    if vid:
+                        place = (ch, subject, series, _episode(src, str(epkey)), str(lang), "", int(n))
+                        out.append((place, str(vid), f"{MANIFEST_NAME}: {prefix}shorts.{lang}.{epkey}.{n}"))
+        for lang, eps in sorted((block.get("videos") or {}).items()):
+            for epkey, entries in sorted((eps or {}).items()):
+                for e in entries or []:
+                    if isinstance(e, dict) and e.get("video_id"):
+                        short = int(e["short"]) if e.get("short") is not None else None
+                        place = (ch, subject, series, _episode(src, str(epkey)), str(lang), str(e.get("run_id") or ""),
+                                 short)
+                        out.append((place, str(e["video_id"]), f"{MANIFEST_NAME}: {prefix}videos.{lang}.{epkey}"))
+    return out
+
+
 def plan_import(ctx, folder: Path, src: WalkerSource, channel: str) -> list[ImportItem]:
-    """What `store import` would do. Records of the file's top level go to its `channel:` (`channel` only when it has
-    none), `channels.<id>` to that id; sidecar files to the mirror channel. Inserts only: a record already in the
-    store is `unchanged` when equal, else `conflict`; a video id is never recorded twice."""
+    """What `store import` would do. Records of the file's top level, and the sidecar files, go to `channel` (see
+    `import_channel`), `channels.<id>` to that id. Inserts only: a record already in the store is `unchanged` when
+    equal, else `conflict`; a video id is never recorded twice. A sidecar file without an id whose run the file
+    records with one becomes one row: the file's body with that id."""
     raw = read_file(folder)
-    top = str(raw.get("channel") or channel)
+    top = channel
     subject, series = _owner(src)
     claimed = _claimed(ctx)
+    recorded = _manifest_ids(src, raw, top)
+    by_place = {place: vid for place, vid, _ in recorded if place[5]}
     planned: dict[str, tuple] = {}
     places: set[tuple] = set()
     items: list[ImportItem] = []
 
-    def video_item(place: tuple, vid: str | None, sidecar: dict, what: str) -> None:
+    def video_item(place: tuple, vid: str | None, sidecar: dict, what: str) -> ImportItem:
         ch, subj, ser, ep, lang, run_id, short = place
         item = ImportItem("yt_video", _key_text(subj, ser, ep, lang, run_id, short), ch, "insert", what)
         holder = (claimed.get(vid) or planned.get(vid)) if vid else None
@@ -133,6 +174,7 @@ def plan_import(ctx, folder: Path, src: WalkerSource, channel: str) -> list[Impo
             if vid:
                 planned[vid] = place
         items.append(item)
+        return item
 
     # sidecar files: every run's, cuts and Shorts
     for f in sidecar_files(src, _all_langs(src, raw)):
@@ -157,9 +199,17 @@ def plan_import(ctx, folder: Path, src: WalkerSource, channel: str) -> list[Impo
             if vid and existing[1] == vid:
                 planned.setdefault(vid, place)
             continue
+        if not vid and by_place.get(place):
+            vid = by_place[place]
+            item = video_item(place, vid, {**body, "video_id": vid}, str(f))
+            if item.action == "insert":
+                item.detail = f"{f}: id from {MANIFEST_NAME}; the file lacks it"
+            continue
         video_item(place, vid, body, str(f))
 
-    # manifest records: episodes' ids and pins, playlists, Shorts' ids
+    # the file's video ids, then pins and playlists
+    for place, vid, where in recorded:
+        video_item(place, vid, {}, where)
     blocks = [(top, raw)] + [(str(c), b) for c, b in sorted((raw.get("channels") or {}).items()) if isinstance(b, dict)]
     for ch, block in blocks:
         parts = [("en", block)] + sorted((block.get("languages") or {}).items())
@@ -167,21 +217,11 @@ def plan_import(ctx, folder: Path, src: WalkerSource, channel: str) -> list[Impo
             part = part or {}
             for epkey, rec in sorted((part.get("episodes") or {}).items()):
                 rec = rec or {}
-                episode = _episode(src, str(epkey))
-                if rec.get("video_id"):
-                    place = (ch, subject, series, episode, lang, str(rec.get("run_id") or ""), None)
-                    video_item(place, str(rec["video_id"]), {}, f"{MANIFEST_NAME}: episodes.{epkey}")
                 if rec.get("pin_run") or rec.get("blank_caption"):
-                    items.append(_pin_item(ctx, ch, subject, series, episode, lang, rec))
+                    items.append(_pin_item(ctx, ch, subject, series, _episode(src, str(epkey)), lang, rec))
             for kind, attr in (("episodes", "playlist"), ("shorts", "shorts_playlist")):
                 if src.kind == "series" and part.get(attr):
                     items.append(_playlist_item(ctx, ch, subject, series, lang, kind, part[attr]))
-        for lang, eps in sorted((block.get("shorts") or {}).items()):
-            for epkey, numbers in sorted((eps or {}).items()):
-                for n, vid in sorted((numbers or {}).items()):
-                    if vid:
-                        place = (ch, subject, series, _episode(src, str(epkey)), str(lang), "", int(n))
-                        video_item(place, str(vid), {}, f"{MANIFEST_NAME}: shorts.{lang}.{epkey}.{n}")
     return items
 
 
@@ -302,13 +342,23 @@ def _block(ctx, src: WalkerSource, channel: str) -> dict:
         for lang, episode, n, vid in cur.fetchall():
             key = SINGLE_KEY if episode == "" else episode
             out.setdefault("shorts", {}).setdefault(lang, {}).setdefault(key, {})[n] = vid
+        # every id the channel holds, so that one export loses none (`episodes` and `shorts` keep one per place)
+        cur.execute("SELECT lang, episode, run_id, short_number, video_id FROM metatube.yt_video WHERE "
+                    "channel_id = %s AND subject = %s AND series = %s AND video_id IS NOT NULL",
+                    (channel, subject, series))
+        rows = sorted(cur.fetchall(), key=lambda r: (r[0], r[1], r[2], -1 if r[3] is None else r[3], r[4]))
+        for lang, episode, run_id, n, vid in rows:
+            key = SINGLE_KEY if episode == "" else episode
+            out.setdefault("videos", {}).setdefault(lang, {}).setdefault(key, []).append(
+                {"run_id": run_id, "short": n, "video_id": vid})
     return out
 
 
-def render_export(ctx, folder: Path, src: WalkerSource) -> str:
-    """The text `export` writes: the same bytes on every machine for the same store."""
+def render_export(ctx, folder: Path, src: WalkerSource, top: str | None = None) -> str:
+    """The text `export` writes: the same bytes on every machine for the same store. `top`: the channel at the top
+    level (default: the file's `channel:`, else the command's)."""
     subject, series = _owner(src)
-    top = str(read_file(folder).get("channel") or ctx.channel)
+    top = top or str(read_file(folder).get("channel") or ctx.channel)
     doc = {"channel": top, "repo": subject, **_block(ctx, src, top)}
     others = sorted(_channels(ctx, subject, series) - {top})
     if others:
@@ -321,10 +371,25 @@ def render_export(ctx, folder: Path, src: WalkerSource) -> str:
     return HEADER + "\n" + buf.getvalue()
 
 
-def export(ctx, folder: Path, src: WalkerSource) -> Path:
-    """Write the source's `metatube.yaml` from the store."""
+def exported(path: Path) -> bool:
+    """True when `path` is missing or was written by `export` (its first line is the header)."""
+    if not Path(path).is_file():
+        return True
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.readline().rstrip("\r\n") == HEADER
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def export(ctx, folder: Path, src: WalkerSource, top: str | None = None, imported: bool = False) -> Path:
+    """Write the source's `metatube.yaml` from the store. A file `export` did not write holds records the store may
+    lack: it is replaced only after `store import` (`imported`), never otherwise."""
     path = Path(folder) / MANIFEST_NAME
-    text = render_export(ctx, folder, src)
+    if not imported and not exported(path):
+        raise StoreError(f"{path} was not written by store export and may hold records the store lacks; "
+                         f"run metatube-helper store import {folder} first")
+    text = render_export(ctx, folder, src, top)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8", newline="\n")
@@ -344,10 +409,20 @@ def check(ctx, folder: Path, src: WalkerSource, lang: str) -> list[dict]:
         out.append({"kind": "manifest_stale", "path": str(path),
                     "detail": "metatube.yaml is not the store's export; run metatube-helper store export"})
     mirror = mirror_channel(Path(folder))
-    for f in sidecar_files(src, [lang]):
+    files = sidecar_files(src, [lang])
+    if files and not mirror:
+        out.append({"kind": "no_mirror_channel", "path": str(path),
+                    "detail": "no channel for the sidecar files: metatube.yaml has no `channel:` and MetaTube has no "
+                              "channel_id; run metatube-helper store export or setup"})
+        return out
+    for f in files:
         key = key_from_path(f)
+        try:
+            data = load_sidecar(f)
+        except (OSError, YAMLError) as e:
+            out.append({"kind": "file_unreadable", "path": str(f), "detail": f"cannot be read ({type(e).__name__})"})
+            continue
         got = get_sidecar(ctx, key, mirror)
-        data = load_sidecar(f)
         body, vid = sidecar_json(data), data.get("video_id")
         if got is None:
             out.append({"kind": "file_not_in_store", "path": str(f),
