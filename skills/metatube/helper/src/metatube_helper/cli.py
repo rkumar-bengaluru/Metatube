@@ -5,6 +5,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from metatube_helper.playlists import (
     shorts_text,
 )
 from metatube_helper.schema import lint
+from metatube_helper.store.settings import StoreError, load_settings, sas_days_left, server_label, walker_dir
 from metatube_helper.sidecars import (
     LiveSidecarError,
     load_sidecar,
@@ -571,6 +573,67 @@ def cmd_playlist_adopt(a: argparse.Namespace) -> int:
     return _emit({"playlist_id": a.playlist_id, "items": its, "flagged": flagged, "adopted": a.confirm})
 
 
+def _store_settings():
+    """The configured store's settings, or a StoreError saying why there are none."""
+    s = load_settings()
+    if s is None:
+        raise StoreError(f"no shared store: {walker_dir() / 'config.yaml'} has no `store:`")
+    return s
+
+
+def cmd_store_migrate(a: argparse.Namespace) -> int:
+    from metatube_helper.store.rows import PgStore
+
+    try:
+        store = PgStore(_store_settings().db_url)
+        try:
+            applied = store.migrate()
+            version = store.schema("metatube")[0]
+        finally:
+            store.close()
+    except StoreError as exc:
+        return _error(str(exc))
+    return _emit({"applied": applied, "version": version})
+
+
+def _schema_status(found: tuple[int, int] | None, problem) -> dict:
+    out: dict = {"version": found[0] if found else None, "compat": found[1] if found else None}
+    issue = problem(found)
+    out["usable"] = issue is None
+    if issue:
+        out["reason"], out["next_step"] = issue
+    return out
+
+
+def cmd_store_status(a: argparse.Namespace) -> int:
+    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry, channels."""
+    from metatube_helper.store.blobs import reachable
+    from metatube_helper.store.rows import PgStore, metatube_problem, walker_problem
+
+    try:
+        s = _store_settings()
+    except StoreError as exc:
+        return _error(str(exc))
+    payload: dict = {"server": server_label(s.db_url)}
+    store = PgStore(s.db_url)
+    try:
+        payload["metatube"] = _schema_status(store.schema("metatube"), metatube_problem)
+        payload["walker"] = _schema_status(store.schema("walker"), walker_problem)
+        payload["channels"] = ([{"channel_id": k, "title": v} for k, v in store.channels().items()]
+                               if payload["metatube"]["version"] is not None else [])
+    except StoreError as exc:
+        down = {"version": None, "compat": None, "usable": False, "reason": str(exc),
+                "next_step": "check WALKER_STORE_URL, the network and the server's firewall"}
+        payload.update(metatube=down, walker=dict(down), channels=[])
+    finally:
+        store.close()
+    ok, reason = reachable(s)
+    payload["container"] = {"name": s.container, "reachable": ok, **({"reason": reason} if reason else {})}
+    payload["sas_days_left"] = sas_days_left(s.blob_url, datetime.now(UTC)) if s.blob_url else None
+    usable = payload["metatube"]["usable"] and payload["walker"]["usable"] and ok
+    return _emit(payload, 0 if usable else 1)
+
+
 def _lang(value: str) -> str:
     if not LANG.match(value):
         raise argparse.ArgumentTypeError(f"a language is two lowercase letters (en, hi), not {value!r}")
@@ -619,6 +682,10 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--confirm", action="store_true"); s.add_argument("--shorts", action="store_true")
     _lang_arg(s); s.set_defaults(fn=cmd_playlist_adopt)
     s = sub.add_parser("secrets-present"); s.set_defaults(fn=cmd_secrets_present)
+    s = sub.add_parser("store", help="the shared store (Walker's Postgres + Azure Blob)")
+    st = s.add_subparsers(dest="action", required=True)
+    st.add_parser("migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)
+    st.add_parser("status", help="the store's schemas, container and channels").set_defaults(fn=cmd_store_status)
     return p
 
 
