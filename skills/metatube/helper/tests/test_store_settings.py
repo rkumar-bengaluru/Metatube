@@ -100,6 +100,17 @@ def test_server_label_hides_credentials():
     assert server_label("postgresql://u:pw@db.example:5432/walker?sslmode=require") == "db.example:5432/walker"
     assert "pw" not in server_label("postgresql://u:pw@db.example/walker")
     assert "secret" not in server_label("host=x password=secret")
+    for url in ("postgresql://admin:4567?x@db.example:5432/walker", "postgresql://admin:45#67@db.example/walker",
+                "postgresql://admin:45/67@db.example/walker"):
+        label = server_label(url)
+        assert "4567" not in label and "45" not in label and "admin" not in label, (url, label)
+        assert "percent-encode" in label
+
+
+def test_redact_hides_authentication_detail():
+    text = redact("Error<AuthenticationErrorDetail>Signature did not match. String to sign was x\nkey"
+                  "</AuthenticationErrorDetail>tail")
+    assert "String to sign" not in text and "tail" in text
 
 
 def test_isolation_points_away_from_real_home():

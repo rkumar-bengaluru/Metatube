@@ -46,3 +46,5 @@ def reachable(s: StoreSettings) -> tuple[bool, str | None]:
         return True, None
     except AzureError as e:
         return False, f"{type(e).__name__}: {redact(str(e))[:300]}; check {_variable(s)} and the network"
+    except Exception as e:  # anything else the SDK raises: still one redacted line, never a traceback
+        return False, f"{type(e).__name__}: {redact(str(e))[:300]}"

@@ -98,7 +98,8 @@ not null:
 - changing `channel_id`, `subject`, `series`, `episode`, `lang` or `short_number`;
 - changing `run_id`, unless it was `''` (run unknown), which may be filled in once.
 
-A row without a `video_id` (a draft) is not guarded.
+A row without a `video_id` (a draft) is not guarded. A second trigger, `metatube.yt_video_no_truncate()`
+(`BEFORE TRUNCATE`, for each statement), refuses truncating `yt_video` at all.
 
 ### `metatube.yt_pin`
 
@@ -168,8 +169,8 @@ The audience retention curve of a video, every fetch kept.
 | `id` | bigint, primary key | |
 | `video_id` | text, not null | |
 | `fetched_at` | timestamptz, not null | |
-| `views_at_fetch` | bigint, null | The video's views when the curve was fetched. |
-| `points` | jsonb, not null | The curve: YouTube's elapsed-ratio and retention values. |
+| `views_at_fetch` | bigint, null | The sum of `yt_daily.views` stored for the video when the curve was fetched. |
+| `points` | jsonb, not null | The curve, 100 entries: `[[elapsed_ratio, audience_watch_ratio, relative_retention], ...]`. |
 
 ## Sidecar files and Walker's prune
 

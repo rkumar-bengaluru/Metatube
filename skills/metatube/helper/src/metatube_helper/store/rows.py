@@ -42,10 +42,8 @@ def metatube_problem(found: tuple[int, int] | None) -> tuple[str, str] | None:
         return "the metatube schema is missing", MIGRATE
     version, compat = found
     if compat != COMPAT:
-        if compat > COMPAT:
-            return (f"the metatube schema is compat {compat}, this MetaTube reads compat {COMPAT}",
-                    "update MetaTube (a newer, incompatible release migrated the store)")
-        return f"the metatube schema is compat {compat}, this MetaTube reads compat {COMPAT}", MIGRATE
+        return (f"the metatube schema is compat {compat}, this MetaTube reads compat {COMPAT}",
+                "update MetaTube (another, incompatible release migrated the store)")
     if version < NEEDS:
         return f"the metatube schema is version {version}, this MetaTube needs {NEEDS} or newer", MIGRATE
     return None

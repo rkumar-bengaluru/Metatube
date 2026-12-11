@@ -149,6 +149,23 @@ def test_row_without_video_id_is_free(store):
 
 
 @pytest.mark.docker
+def test_yt_video_cannot_be_truncated(store):
+    _row(store)
+    with pytest.raises(psycopg.errors.RaiseException) as e:
+        _update(store, "TRUNCATE metatube.yt_video")
+    assert str(plain_error(e.value)) == "yt_video cannot be truncated"
+    _update(store, "TRUNCATE metatube.yt_daily")  # only yt_video is guarded
+
+
+@pytest.mark.docker
+def test_compat_below_one_also_says_update(store, pg_url):
+    migrate_walker(pg_url)
+    _update(store, "UPDATE metatube.schema_version SET compat = 0")
+    with pytest.raises(StoreError, match="update MetaTube"):
+        store.check()
+
+
+@pytest.mark.docker
 def test_channel_cannot_move(store):
     _row(store)
     store.register_channel("UCb", "Beta")

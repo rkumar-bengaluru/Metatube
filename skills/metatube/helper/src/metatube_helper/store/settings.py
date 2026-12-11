@@ -112,6 +112,8 @@ def container_of(blob_url: str) -> str:
 def redact(message: str) -> str:
     """A message with any SAS signature or account key removed."""
     message = re.sub(r"sig=[^&\s]*", "sig=<hidden>", message)
+    message = re.sub(r"<AuthenticationErrorDetail>.*?</AuthenticationErrorDetail>",
+                     "<AuthenticationErrorDetail><hidden></AuthenticationErrorDetail>", message, flags=re.DOTALL)
     return re.sub(r"AccountKey=[^;]*", "AccountKey=<hidden>", message)
 
 
@@ -133,11 +135,15 @@ def sas_days_left(blob_url: str, now: datetime) -> int | None:
 
 def server_label(db_url: str) -> str:
     """`host:port/db` of a database URL, never its user or password."""
+    unsafe = "(WALKER_STORE_URL could not be read safely; percent-encode its password)"
     try:
         url = urlparse(db_url)
         host, port = url.hostname, url.port
     except ValueError:
-        return "(WALKER_STORE_URL is not a URL)"
+        return unsafe if "@" in db_url else "(WALKER_STORE_URL is not a URL)"
+    # an unencoded ?, # or / in the password ends the netloc early: the rest of the credentials would show as path
+    if ("@" in db_url and "@" not in url.netloc) or (host and host == url.username):
+        return unsafe
     if url.scheme not in ("postgres", "postgresql") or not host:
         return "(WALKER_STORE_URL is not a postgresql:// URL)"
     name = url.path.lstrip("/")

@@ -65,3 +65,12 @@ $$;
 
 CREATE TRIGGER yt_video_guard BEFORE UPDATE OR DELETE ON metatube.yt_video
   FOR EACH ROW EXECUTE FUNCTION metatube.yt_video_guard();
+
+CREATE FUNCTION metatube.yt_video_no_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'metatube: yt_video cannot be truncated';
+END
+$$;
+
+CREATE TRIGGER yt_video_no_truncate BEFORE TRUNCATE ON metatube.yt_video
+  FOR EACH STATEMENT EXECUTE FUNCTION metatube.yt_video_no_truncate();
