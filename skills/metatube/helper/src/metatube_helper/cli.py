@@ -1148,6 +1148,32 @@ def cmd_pin(a: argparse.Namespace) -> int:
                   **_export_after(ctx, folder, src)})
 
 
+def _today():
+    from datetime import date
+
+    return date.today()
+
+
+def cmd_analytics_fetch(a: argparse.Namespace) -> int:
+    from metatube_helper.store import analytics
+
+    src, ctx, code = _store_source(a)
+    if src is None:
+        return code
+    if a.days < 1:
+        return _error("--days must be 1 or more")
+    try:
+        # looked up at call time, so the tests' fakes of either are used
+        videos, scope = analytics.fetch(ctx, src, a.lang, a.days, _today(), run_ytstudio,
+                                        lambda *x: ytstudio.run_ytstudio_python(*x))
+    except (StoreError, RuntimeError) as exc:
+        return _error(str(exc))
+    payload: dict = {"videos": videos}
+    if scope:
+        payload["scope_error"] = "log in again: ytstudio login (the login lacks YouTube Analytics' scope)"
+    return _emit(payload, 1 if any(v["status"] == "failed" for v in videos) else 0)
+
+
 def _schema_status(found: tuple[int, int] | None, problem) -> dict:
     out: dict = {"version": found[0] if found else None, "compat": found[1] if found else None}
     issue = problem(found)
@@ -1248,6 +1274,12 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--confirm", action="store_true"); s.add_argument("--shorts", action="store_true")
     _lang_arg(s); s.set_defaults(fn=cmd_playlist_adopt)
     s = leaf(sub, "secrets-present"); s.set_defaults(fn=cmd_secrets_present)
+    s = sub.add_parser("analytics", help="store mode: YouTube analytics of a Walker source's videos")
+    an = s.add_subparsers(dest="action", required=True)
+    c = leaf(an, "fetch", help="from YouTube into the store (the bare `analytics SOURCE` is this)")
+    c.add_argument("source"); c.add_argument("--days", type=int, default=28)
+    c.add_argument("--lang", default=None, help="one language only (default: all)")
+    c.add_argument("--repo", default=None); c.set_defaults(fn=cmd_analytics_fetch)
     s = sub.add_parser("store", help="the shared store (Walker's Postgres + Azure Blob)")
     st = s.add_subparsers(dest="action", required=True)
     leaf(st, "migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)
@@ -1274,8 +1306,27 @@ def _parser() -> argparse.ArgumentParser:
 _DASH_ID = re.compile(r"^-[A-Za-z0-9_][A-Za-z0-9_-]{9}$")
 
 
+_VALUED = {"--profile", "--days", "--lang", "--channel", "--repo"}
+
+
+def _analytics_default(argv: list[str]) -> list[str]:
+    """`analytics [options] SOURCE` is `analytics fetch [options] SOURCE`."""
+    if not argv or argv[0] != "analytics":
+        return argv
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _VALUED:
+            i += 2
+        elif tok.startswith("-"):
+            i += 1
+        else:
+            return argv if tok in ("fetch", "report") else ["analytics", "fetch", *argv[1:]]
+    return argv
+
+
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
+    argv = _analytics_default(sys.argv[1:] if argv is None else list(argv))
     argv = [f"https://youtu.be/{a}" if _DASH_ID.match(a) else a for a in argv]
     args = _parser().parse_args(argv)
     global _PROFILE, _CHANNEL
