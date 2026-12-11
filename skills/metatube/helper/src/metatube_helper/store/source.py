@@ -7,11 +7,16 @@ the channel, never from sidecar files."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
-from metatube_helper.manifest import SINGLE_KEY, EpisodeRecord, Manifest, PlaylistRecord
+from ruamel.yaml import YAML, YAMLError
+
+from metatube_helper.config import load_config
+from metatube_helper.manifest import MANIFEST_NAME, SINGLE_KEY, EpisodeRecord, Manifest, PlaylistRecord
+from metatube_helper.sidecars import LiveSidecarError, load_sidecar, replace_video_id, set_video_id, write_sidecar
 from metatube_helper.store import walker_read
+from metatube_helper.store.rows import plain_error
 from metatube_helper.store.settings import StoreError
 from metatube_helper.walker import (
     RUN_ID,
@@ -207,3 +212,147 @@ def load_manifest_store(ctx, src: WalkerSource, lang: str, channel: str) -> Mani
             else:
                 m.shorts_playlist = record
     return m
+
+
+def Jsonb(value):  # noqa: N802 - psycopg's adapter, imported only when a write is made
+    from psycopg.types.json import Jsonb as _Jsonb
+
+    return _Jsonb(value)
+
+
+# -- sidecars and video ids in yt_video (store mode) ------------------------------------------------------------
+
+_KEY_WHERE = ("channel_id = %s AND subject = %s AND series = %s AND episode = %s AND lang = %s AND run_id = %s "
+              "AND short_number IS NOT DISTINCT FROM %s")
+
+
+def _key_params(channel: str, key) -> tuple:
+    return (channel, key.subject, key.series, key.episode, key.lang, key.run_id, key.short_number)
+
+
+def sidecar_json(data) -> dict:
+    """A sidecar (ruamel's CommentedMap) as plain JSON types, key order kept; a date or time as ISO text."""
+    def plain(v):
+        if isinstance(v, dict):
+            return {str(k): plain(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [plain(x) for x in v]
+        if isinstance(v, (datetime, date)):
+            return v.isoformat()
+        if isinstance(v, bool) or v is None:
+            return v
+        if isinstance(v, int):
+            return int(v)
+        if isinstance(v, float):
+            return float(v)
+        return str(v)
+
+    return plain(data)
+
+
+def mirror_channel(source: Path | None) -> str | None:
+    """The one channel the sidecar file beside a video mirrors: the `channel:` of the source's exported
+    `metatube.yaml` (when given and it has one), else MetaTube's configured `channel_id`."""
+    if source is not None:
+        path = Path(source) / MANIFEST_NAME
+        if path.is_file():
+            try:
+                raw = YAML(typ="safe").load(path.read_text(encoding="utf-8")) or {}
+            except (OSError, YAMLError):
+                raw = {}
+            if isinstance(raw, dict) and raw.get("channel"):
+                return str(raw["channel"])
+    return load_config().channel_id
+
+
+def get_sidecar(ctx, key, channel: str) -> tuple[dict, str | None] | None:
+    """(sidecar, video_id) of the channel's row for `key`; None when there is none."""
+    with ctx.store.snapshot() as cur:
+        cur.execute(f"SELECT sidecar, video_id FROM metatube.yt_video WHERE {_KEY_WHERE}", _key_params(channel, key))
+        found = cur.fetchone()
+    return (found[0], found[1]) if found else None
+
+
+def _file_id(file: Path | None) -> str | None:
+    if file is None or not file.is_file():
+        return None
+    vid = load_sidecar(file).get("video_id")
+    return str(vid) if vid else None
+
+
+def put_sidecar(ctx, key, channel: str, data, file: Path | None) -> None:
+    """Write the channel's row for `key` and, after it commits, the sidecar file (`file`: only the mirror channel's,
+    only when the run folder is here). A `video_id` that differs from the row's, or a file that holds another id than
+    the row, refuses before anything is written."""
+    import psycopg
+
+    body = sidecar_json(data)
+    new_id = body.get("video_id")
+    try:
+        with ctx.store.transaction() as cur:
+            cur.execute(f"SELECT video_id FROM metatube.yt_video WHERE {_KEY_WHERE} FOR UPDATE",
+                        _key_params(channel, key))
+            found = cur.fetchone()
+            row_id = found[0] if found else None
+            if row_id and new_id != row_id:
+                raise LiveSidecarError(f"video_id {row_id} is live and cannot be changed or removed")
+            final = row_id or new_id
+            if found:
+                cur.execute(f"UPDATE metatube.yt_video SET sidecar = %s, video_id = %s, sidecar_updated_at = now() "
+                            f"WHERE {_KEY_WHERE}", (Jsonb(body), final, *_key_params(channel, key)))
+            else:
+                cur.execute("INSERT INTO metatube.yt_video (channel_id, subject, series, episode, lang, run_id, "
+                            "short_number, sidecar, video_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                            (*_key_params(channel, key), Jsonb(body), final))
+            fid = _file_id(file)
+            if fid and fid != final:
+                raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
+                                       f"{'has ' + final if final else 'has none'}; nothing was written")
+    except psycopg.Error as e:
+        raise plain_error(e, ctx.profile) from None
+    if file is not None:
+        write_sidecar(file, data)
+
+
+def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | None = None,
+                     file: Path | None = None) -> None:
+    """Record the video id in the channel's row (which must exist). With `replace_old` (the caller checked the
+    channel, and YouTube said the old video is gone), the trigger lets the id change and `uploaded_at` is dropped.
+    The file (the mirror channel's, when the run folder is here) is updated after the row commits."""
+    import psycopg
+
+    try:
+        with ctx.store.transaction() as cur:
+            cur.execute(f"SELECT sidecar, video_id FROM metatube.yt_video WHERE {_KEY_WHERE} FOR UPDATE",
+                        _key_params(channel, key))
+            found = cur.fetchone()
+            if found is None:
+                raise StoreError(f"no sidecar for this video on channel {channel}; "
+                                 f"write-sidecar --channel {channel} first")
+            body, row_id = dict(found[0]), found[1]
+            if replace_old:
+                if row_id != replace_old:
+                    raise LiveSidecarError(f"the store's row has video_id {row_id}, not {replace_old}")
+                cur.execute("SELECT set_config('metatube.replace_video_id', %s, true)", (replace_old,))
+                body.pop("uploaded_at", None)
+            elif row_id == video_id:
+                return
+            elif row_id:
+                raise LiveSidecarError(f"already has video_id {row_id}")
+            body["video_id"] = video_id
+            fid = _file_id(file)
+            if fid and fid not in (row_id, video_id):
+                raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
+                                       f"{'has ' + row_id if row_id else 'has none'}; nothing was written")
+            cur.execute(f"UPDATE metatube.yt_video SET video_id = %s, sidecar = %s, sidecar_updated_at = now() "
+                        f"WHERE {_KEY_WHERE}", (video_id, Jsonb(body), *_key_params(channel, key)))
+    except psycopg.Error as e:
+        raise plain_error(e, ctx.profile) from None
+    if file is None:
+        return
+    if not file.is_file():
+        write_sidecar(file, body)
+    elif replace_old and _file_id(file) == replace_old:
+        replace_video_id(file, video_id, expected_old=replace_old)
+    else:
+        set_video_id(file, video_id)

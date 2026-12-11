@@ -145,8 +145,76 @@ def _source_holders(folder: Path, sidecar: Path, video_id: str) -> list[str]:
     return holders
 
 
+def _sidecar_ctx(path: Path):
+    """(key, StoreContext) for a sidecar path in store mode (a store is configured and the path is a Walker run's
+    sidecar under its home); (None, None) in file mode. Raises _SourceError when the store cannot be used."""
+    from metatube_helper.store.keys import key_from_path
+    from metatube_helper.store.settings import configured
+
+    try:
+        if not configured():
+            return None, None
+    except StoreError as exc:
+        raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
+    key = key_from_path(path)
+    if key is None:
+        return None, None
+    if "sidecar" not in _CTX:
+        from metatube_helper.store.mode import open_context
+
+        try:
+            _CTX["sidecar"] = open_context(_profile(), _CHANNEL)
+        except StoreError as exc:
+            raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
+        except RuntimeError as exc:
+            raise _SourceError(str(exc), 1) from None
+    return key, _CTX["sidecar"]
+
+
+def _mirror_file(a: argparse.Namespace, target: Path, channel: str) -> Path | None:
+    """The sidecar file to keep in step: only the mirror channel's, and only when the run folder is here."""
+    from metatube_helper.store.source import mirror_channel
+
+    mirror = mirror_channel(Path(a.source) if getattr(a, "source", None) else None)
+    return target if channel == mirror and target.parent.is_dir() else None
+
+
+def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
+    from metatube_helper.channel import ChannelMismatch, require_channel
+    from metatube_helper.store.source import get_sidecar, set_row_video_id
+
+    profile = _profile()
+    try:
+        video_id = parse_video_ref(a.ref)
+        if a.replace_deleted:  # the row of the command's channel; refused unless the profile is on it
+            got = get_sidecar(ctx, key, ctx.channel)
+            old = got[1] if got else None
+            if old and old != video_id:
+                require_channel(ctx.channel, profile, ctx.titles)
+                exists = video_exists(old, profile)
+                if exists is not False:
+                    state = "still exists" if exists else "could not be checked"
+                    return _error(f"current video {old} {state}; refusing to replace it")
+                set_row_video_id(ctx, key, ctx.channel, video_id, replace_old=old,
+                                 file=_mirror_file(a, sidecar, ctx.channel))
+                return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": ctx.channel})
+        channel = live_channel(profile).channel_id  # a new id goes to the row of the channel it was uploaded to
+        set_row_video_id(ctx, key, channel, video_id, file=_mirror_file(a, sidecar, channel))
+    except ChannelMismatch as exc:
+        return _error(str(exc))
+    except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
+        return _error(str(exc))
+    return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel})
+
+
 def cmd_set_video_id(a: argparse.Namespace) -> int:
     sidecar = Path(a.sidecar)
+    try:
+        key, ctx = _sidecar_ctx(sidecar)
+    except _SourceError as exc:
+        return _error(str(exc), exc.code)
+    if ctx is not None:
+        return _set_video_id_store(a, sidecar, key, ctx)
     if not sidecar.is_file():
         return _error(f"no sidecar at {sidecar}; write it with write-sidecar first")
     try:
@@ -173,8 +241,36 @@ def cmd_set_video_id(a: argparse.Namespace) -> int:
     return _emit({"sidecar": a.sidecar, "video_id": video_id})
 
 
+def _write_sidecar_store(a: argparse.Namespace, target: Path, key, ctx) -> int:
+    from metatube_helper.channel import ensure_registered
+    from metatube_helper.store.source import get_sidecar, put_sidecar
+
+    channel = ctx.channel
+    try:
+        data = load_sidecar(Path(a.draft))
+        got = get_sidecar(ctx, key, channel)
+        if got and got[1] and "video_id" not in data:
+            data["video_id"] = got[1]  # a revision of a live video keeps its id: the row's, not the file's
+        result = lint(data)
+        if not result.ok:
+            return _emit({"errors": result.errors, "warnings": result.warnings}, 1)
+        ensure_registered(ctx.store, channel, _profile())
+        file = _mirror_file(a, target, channel)
+        put_sidecar(ctx, key, channel, data, file)
+    except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
+        return _error(str(exc))
+    return _emit({"sidecar": str(target), "written": True, "warnings": result.warnings + _lang_warnings(target, data),
+                  "channel": channel, "file_written": file is not None})
+
+
 def cmd_write_sidecar(a: argparse.Namespace) -> int:
     target = Path(a.sidecar)
+    try:
+        key, ctx = _sidecar_ctx(target)
+    except _SourceError as exc:
+        return _error(str(exc), exc.code)
+    if ctx is not None:
+        return _write_sidecar_store(a, target, key, ctx)
     try:
         data = load_sidecar(Path(a.draft))
         existing_id = load_sidecar(target).get("video_id") if target.exists() else None
@@ -805,7 +901,10 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--replace-deleted", action="store_true"); s.add_argument("--source", default=None)
     s.set_defaults(fn=cmd_set_video_id)
     s = leaf(sub, "write-sidecar"); s.add_argument("sidecar")
-    s.add_argument("--from", dest="draft", required=True); s.set_defaults(fn=cmd_write_sidecar)
+    s.add_argument("--from", dest="draft", required=True)
+    s.add_argument("--source", default=None, help="store mode: the Walker source (its metatube.yaml's channel:)")
+    s.add_argument("--channel", default=None, help="store mode: the channel this sidecar is for (UC...)")
+    s.set_defaults(fn=cmd_write_sidecar)
     s = leaf(sub, "update"); s.add_argument("sidecar"); s.add_argument("--execute", action="store_true")
     s.set_defaults(fn=cmd_update)
     s = leaf(sub, "upload"); s.add_argument("folder"); s.add_argument("--execute", action="store_true")
@@ -858,7 +957,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.fn(args)
     finally:
-        for ctx in _CTX.values():
+        for ctx in {id(c): c for c in _CTX.values()}.values():
             if ctx is not None:
                 ctx.store.close()
         _CTX.clear()
