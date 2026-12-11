@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from metatube_helper import ytstudio
+from metatube_helper import channel, cli, ytstudio
 
 PG_PORT = 55432
 PG_ADMIN = f"postgresql://postgres:walker@127.0.0.1:{PG_PORT}/walker"
@@ -46,6 +46,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("METATUBE_CACHE", str(tmp_path / "_cache"))
     for name in SECRET_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "_PROFILE", None)  # each test starts as a new process
 
 
 def _forbidden(argv) -> bool:
@@ -83,6 +84,9 @@ def no_youtube(monkeypatch):
 
     monkeypatch.setattr(ytstudio.subprocess, "run", guard)
     monkeypatch.setattr(ytstudio, "ytstudio_python", fake_python)
+    channel.forget()  # each test starts as a new process: no channel asked yet
+    yield
+    channel.forget()
 
 
 @pytest.fixture

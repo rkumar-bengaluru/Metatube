@@ -12,6 +12,7 @@ from typing import Any
 from ruamel.yaml import YAML, YAMLError
 
 from metatube_helper import ytstudio
+from metatube_helper.channel import live_channel
 from metatube_helper.config import config_path, default_mode, load_config, save_config, set_value
 from metatube_helper.discover import discover, to_jsonable
 from metatube_helper.episodes import EpisodeState, resolve, walker_entries
@@ -67,8 +68,11 @@ def _error(message: str, code: int = 1) -> int:
     return _emit({"error": message}, code)
 
 
+_PROFILE: str | None = None  # the leaf's --profile, set by main for this process
+
+
 def _profile() -> str:
-    return load_config().ytstudio_profile
+    return _PROFILE or load_config().ytstudio_profile
 
 
 def cmd_discover(a: argparse.Namespace) -> int:
@@ -97,6 +101,12 @@ def cmd_auth_check(a: argparse.Namespace) -> int:
     r = auth_check(_profile())
     payload = {"status": r.status, "detail": r.detail,
                "installed_version": installed_version(), "pinned_version": PINNED_VERSION}
+    if r.status == "ok":
+        try:
+            live = live_channel(_profile())
+            payload.update(channel_id=live.channel_id, channel_title=live.title)
+        except RuntimeError as exc:
+            payload.update(channel_id=None, channel_title=None, channel_error=str(exc))
     return _emit(payload, 0 if r.status == "ok" else 1)
 
 
@@ -596,6 +606,47 @@ def cmd_store_migrate(a: argparse.Namespace) -> int:
     return _emit({"applied": applied, "version": version})
 
 
+def _metatube_store():
+    """A PgStore on the configured store whose `metatube` schema this MetaTube can use (no Walker source needed)."""
+    from metatube_helper.store.rows import PgStore, metatube_problem
+
+    store = PgStore(_store_settings().db_url)
+    try:
+        problem = metatube_problem(store.schema("metatube"))
+    except StoreError:
+        store.close()
+        raise
+    if problem:
+        store.close()
+        raise StoreError(f"{problem[0]}; {problem[1]}")
+    return store
+
+
+def cmd_channel_register(a: argparse.Namespace) -> int:
+    try:
+        store = _metatube_store()
+        try:
+            live = live_channel(_profile())
+            store.register_channel(live.channel_id, live.title)
+        finally:
+            store.close()
+    except (StoreError, RuntimeError) as exc:
+        return _error(str(exc))
+    return _emit({"registered": True, "profile": _profile(), "channel_id": live.channel_id, "title": live.title})
+
+
+def cmd_channel_list(a: argparse.Namespace) -> int:
+    try:
+        store = _metatube_store()
+        try:
+            rows = store.channels()
+        finally:
+            store.close()
+    except StoreError as exc:
+        return _error(str(exc))
+    return _emit({"channels": [{"channel_id": k, "title": v} for k, v in rows.items()]})
+
+
 def _schema_status(found: tuple[int, int] | None, problem) -> dict:
     out: dict = {"version": found[0] if found else None, "compat": found[1] if found else None}
     issue = problem(found)
@@ -647,45 +698,56 @@ def _lang_arg(s: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="metatube-helper")
     sub = p.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--profile", default=None,
+                        help="the ytstudio profile to use (default: config's ytstudio_profile)")
 
-    s = sub.add_parser("discover"); s.add_argument("folder"); s.set_defaults(fn=cmd_discover)
-    s = sub.add_parser("lint"); s.add_argument("path"); s.set_defaults(fn=cmd_lint)
-    s = sub.add_parser("auth-check"); s.set_defaults(fn=cmd_auth_check)
-    s = sub.add_parser("match"); s.add_argument("folder"); s.add_argument("--limit", type=int, default=50)
+    def leaf(parent, name: str, **kw) -> argparse.ArgumentParser:
+        """A subcommand that runs: every one takes --profile."""
+        return parent.add_parser(name, parents=[common], **kw)
+
+    s = leaf(sub, "discover"); s.add_argument("folder"); s.set_defaults(fn=cmd_discover)
+    s = leaf(sub, "lint"); s.add_argument("path"); s.set_defaults(fn=cmd_lint)
+    s = leaf(sub, "auth-check"); s.set_defaults(fn=cmd_auth_check)
+    s = leaf(sub, "match"); s.add_argument("folder"); s.add_argument("--limit", type=int, default=50)
     _lang_arg(s); s.set_defaults(fn=cmd_match)
-    s = sub.add_parser("set-video-id"); s.add_argument("sidecar"); s.add_argument("ref")
+    s = leaf(sub, "set-video-id"); s.add_argument("sidecar"); s.add_argument("ref")
     s.add_argument("--replace-deleted", action="store_true"); s.add_argument("--source", default=None)
     s.set_defaults(fn=cmd_set_video_id)
-    s = sub.add_parser("write-sidecar"); s.add_argument("sidecar")
+    s = leaf(sub, "write-sidecar"); s.add_argument("sidecar")
     s.add_argument("--from", dest="draft", required=True); s.set_defaults(fn=cmd_write_sidecar)
-    s = sub.add_parser("update"); s.add_argument("sidecar"); s.add_argument("--execute", action="store_true")
+    s = leaf(sub, "update"); s.add_argument("sidecar"); s.add_argument("--execute", action="store_true")
     s.set_defaults(fn=cmd_update)
-    s = sub.add_parser("upload"); s.add_argument("folder"); s.add_argument("--execute", action="store_true")
+    s = leaf(sub, "upload"); s.add_argument("folder"); s.add_argument("--execute", action="store_true")
     s.add_argument("--max", type=int, default=None); s.set_defaults(fn=cmd_upload)
-    s = sub.add_parser("quota"); s.add_argument("folder")
+    s = leaf(sub, "quota"); s.add_argument("folder")
     s.add_argument("--mode", choices=["update", "upload"], required=True); _lang_arg(s); s.set_defaults(fn=cmd_quota)
     s = sub.add_parser("config"); cs = s.add_subparsers(dest="action", required=True)
-    cs.add_parser("show").set_defaults(fn=cmd_config)
-    c = cs.add_parser("set"); c.add_argument("key"); c.add_argument("value"); c.set_defaults(fn=cmd_config)
-    s = sub.add_parser("walker-status"); s.add_argument("source"); s.add_argument("--repo", default=None)
+    leaf(cs, "show").set_defaults(fn=cmd_config)
+    c = leaf(cs, "set"); c.add_argument("key"); c.add_argument("value"); c.set_defaults(fn=cmd_config)
+    s = leaf(sub, "walker-status"); s.add_argument("source"); s.add_argument("--repo", default=None)
     s.set_defaults(fn=cmd_walker_status)
-    s = sub.add_parser("walker-sync"); s.add_argument("source"); _lang_arg(s); s.set_defaults(fn=cmd_walker_sync)
-    s = sub.add_parser("playlist-draft"); s.add_argument("source")
+    s = leaf(sub, "walker-sync"); s.add_argument("source"); _lang_arg(s); s.set_defaults(fn=cmd_walker_sync)
+    s = leaf(sub, "playlist-draft"); s.add_argument("source")
     s.add_argument("--from", dest="draft", default=None); s.add_argument("--shorts", action="store_true")
     _lang_arg(s); s.set_defaults(fn=cmd_playlist_draft)
-    s = sub.add_parser("playlist"); s.add_argument("source"); s.add_argument("--execute", action="store_true")
+    s = leaf(sub, "playlist"); s.add_argument("source"); s.add_argument("--execute", action="store_true")
     s.add_argument("--create-new", action="store_true",
                    help="the same-title playlist is a different one; create this series' own")
     s.add_argument("--shorts", action="store_true", help="the series' Shorts playlist, not its episode playlist")
     _lang_arg(s); s.set_defaults(fn=cmd_playlist)
-    s = sub.add_parser("playlist-adopt"); s.add_argument("source"); s.add_argument("playlist_id")
+    s = leaf(sub, "playlist-adopt"); s.add_argument("source"); s.add_argument("playlist_id")
     s.add_argument("--confirm", action="store_true"); s.add_argument("--shorts", action="store_true")
     _lang_arg(s); s.set_defaults(fn=cmd_playlist_adopt)
-    s = sub.add_parser("secrets-present"); s.set_defaults(fn=cmd_secrets_present)
+    s = leaf(sub, "secrets-present"); s.set_defaults(fn=cmd_secrets_present)
     s = sub.add_parser("store", help="the shared store (Walker's Postgres + Azure Blob)")
     st = s.add_subparsers(dest="action", required=True)
-    st.add_parser("migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)
-    st.add_parser("status", help="the store's schemas, container and channels").set_defaults(fn=cmd_store_status)
+    leaf(st, "migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)
+    leaf(st, "status", help="the store's schemas, container and channels").set_defaults(fn=cmd_store_status)
+    s = sub.add_parser("channel", help="the YouTube channels registered in the shared store")
+    ch = s.add_subparsers(dest="action", required=True)
+    leaf(ch, "register", help="register the profile's channel").set_defaults(fn=cmd_channel_register)
+    leaf(ch, "list", help="the registered channels").set_defaults(fn=cmd_channel_list)
     return p
 
 
@@ -698,6 +760,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     argv = [f"https://youtu.be/{a}" if _DASH_ID.match(a) else a for a in argv]
     args = _parser().parse_args(argv)
+    global _PROFILE
+    _PROFILE = getattr(args, "profile", None)
     return args.fn(args)
 
 
