@@ -130,6 +130,21 @@ class PgStore:
             raise StoreError(f"the store refused a read ({_sqlstate_class(e.sqlstate)}; {type(e).__name__})") from None
 
     @contextmanager
+    def snapshot(self) -> Iterator:
+        """One `REPEATABLE READ` read transaction (a reader never sees half a Walker sync); yields its cursor. A
+        database error becomes a StoreError naming its class."""
+        import psycopg
+
+        conn = self.open()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    yield cur
+        except psycopg.Error as e:
+            raise StoreError(f"the store refused a read ({_sqlstate_class(e.sqlstate)}; {type(e).__name__})") from None
+
+    @contextmanager
     def transaction(self) -> Iterator:
         """One write transaction on the instance's connection; yields its cursor. psycopg errors pass through (map a
         refused write with `plain_error`)."""

@@ -4,6 +4,11 @@ azure is imported only inside functions."""
 
 from __future__ import annotations
 
+import hashlib
+import os
+from pathlib import Path
+from typing import Protocol
+
 from metatube_helper.store.settings import StoreError, StoreSettings, redact
 
 # Never stored: a HEAD on it tells whether the container answers.
@@ -48,3 +53,84 @@ def reachable(s: StoreSettings) -> tuple[bool, str | None]:
         return False, f"{type(e).__name__}: {redact(str(e))[:300]}; check {_variable(s)} and the network"
     except Exception as e:  # anything else the SDK raises: still one redacted line, never a traceback
         return False, f"{type(e).__name__}: {redact(str(e))[:300]}"
+
+
+class Blobs(Protocol):
+    def head(self, key: str) -> int | None: ...
+
+    def get(self, key: str, dest: Path) -> None: ...
+
+
+class AzureBlobs:
+    """The container, read only: a HEAD and a download. Every SDK message is redacted."""
+
+    def __init__(self, s: StoreSettings):
+        self._s = s
+        self._container = open_container(s)
+
+    def _fail(self, doing: str, e: Exception) -> StoreError:
+        return StoreError(f"{doing} failed ({type(e).__name__}: {redact(str(e))[:300]}); "
+                          f"check {_variable(self._s)} and the network")
+
+    def head(self, key: str) -> int | None:
+        from azure.core.exceptions import AzureError, ResourceNotFoundError
+
+        try:
+            return int(self._container.get_blob_client(key).get_blob_properties().size)
+        except ResourceNotFoundError:
+            return None
+        except AzureError as e:
+            raise self._fail("looking for a file in the shared store", e) from None
+
+    def get(self, key: str, dest: Path) -> None:
+        from azure.core.exceptions import AzureError
+
+        try:
+            with open(dest, "wb") as f:
+                self._container.get_blob_client(key).download_blob().readinto(f)
+        except AzureError as e:
+            raise self._fail("downloading a file from the shared store", e) from None
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(blobs: Blobs, f, dest: Path) -> Path:
+    """Fetch a stored file (a `walker_read.StoredFile`) to `dest` through `dest.part`, checked against its size and
+    sha256 before the rename; a mismatch leaves nothing and names the file's `rel_path`."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        blobs.get(f.blob_key, part)
+        if part.stat().st_size != f.bytes or _sha256(part) != f.sha256:
+            raise StoreError(f"{f.rel_path} from the shared store does not match its recorded size and sha256")
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
+    return dest
+
+
+def cache_dir() -> Path:
+    """MetaTube's cache: `$METATUBE_CACHE`, else `~/.cache/metatube`."""
+    override = os.environ.get("METATUBE_CACHE")
+    return Path(override) if override else Path.home() / ".cache" / "metatube"
+
+
+CACHEABLE = (".srt",)  # small files only: videos are never cached
+
+
+def cached(blobs: Blobs, f, suffix: str) -> Path:
+    """A small stored file (`.srt`) in the cache, `blobs/sha256/<2 hex>/<sha256><suffix>`; fetched (and checked) only
+    when absent."""
+    if suffix not in CACHEABLE:
+        raise ValueError(f"only {', '.join(CACHEABLE)} files are cached, not {suffix!r}")
+    path = cache_dir() / "blobs" / "sha256" / f.sha256[:2] / f"{f.sha256}{suffix}"
+    if path.is_file() and path.stat().st_size == f.bytes:
+        return path
+    return download(blobs, f, path)
