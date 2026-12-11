@@ -6,6 +6,8 @@ requires-python = ">=3.12"
 dependencies = [
     "ruamel.yaml>=0.18",
     "pydantic>=2.5",
+    "psycopg[binary]>=3.2",
+    "azure-storage-blob>=12.20",
 ]
 
 [project.scripts]
@@ -23,3 +25,4 @@ packages = ["src/metatube_helper"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["docker: needs the walker-store compose stack"]

@@ -1,0 +1,171 @@
+"""Isolation for every test: MetaTube's config, Walker's folder and the cache live under tmp_path; nothing may run
+ytstudio, ytstudio's Python or `uv tool dir`. Fixtures for the `docker` tests (Walker's walker-store compose stack:
+Postgres on 127.0.0.1:55432, Azurite on 127.0.0.1:51000) skip when the stack is down."""
+
+import re
+import socket
+import subprocess
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from metatube_helper import ytstudio
+
+PG_PORT = 55432
+PG_ADMIN = f"postgresql://postgres:walker@127.0.0.1:{PG_PORT}/walker"
+AZURITE_PORT = 51000
+# Azurite's published development account key (the same for every Azurite install), not a secret.
+AZURITE = ("DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;"
+           "AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;"
+           f"BlobEndpoint=http://127.0.0.1:{AZURITE_PORT}/devstoreaccount1;")
+WALKER_0001 = Path(__file__).parent / "fixtures" / "walker_0001.sql"
+SECRET_VARS = ("WALKER_STORE_URL", "WALKER_BLOB_URL", "WALKER_BLOB_CONNECTION", "WALKER_BLOB_CONTAINER")
+FAKE_YTSTUDIO_PYTHON = Path("/nonexistent/ytstudio-cli/python")
+_YT_SCRIPT = re.compile(r"yt_.*\.py", re.IGNORECASE)
+
+
+# 0.6.1 tests that run the installed ytstudio for real (a dry-run upload): the guard forbids that, so they are
+# skipped here rather than failed; their files are kept as they were.
+REAL_YTSTUDIO_TESTS = {"test_ytstudio_dry_run_accepts_examples"}
+
+
+def pytest_collection_modifyitems(config, items):
+    skip = pytest.mark.skip(reason="runs the real ytstudio; tests never run ytstudio")
+    for item in items:
+        if getattr(item, "originalname", item.name) in REAL_YTSTUDIO_TESTS:
+            item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path, monkeypatch):
+    """MetaTube's config, Walker's folder and MetaTube's cache under tmp_path; no store secret from the machine."""
+    monkeypatch.setenv("METATUBE_CONFIG", str(tmp_path / "_metatube" / "config.yaml"))
+    monkeypatch.setenv("WALKER_HOME", str(tmp_path / "_walker"))
+    monkeypatch.setenv("METATUBE_CACHE", str(tmp_path / "_cache"))
+    for name in SECRET_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _forbidden(argv) -> bool:
+    if isinstance(argv, (str, bytes)):
+        text = argv.decode() if isinstance(argv, bytes) else argv
+        return "ytstudio" in text or bool(_YT_SCRIPT.search(text)) or "uv tool dir" in text
+    items = [str(x) for x in argv]
+    if not items:
+        return False
+    if Path(items[0]).stem.lower() == "ytstudio":
+        return True
+    if any(_YT_SCRIPT.fullmatch(Path(i).name) for i in items):
+        return True
+    return [Path(items[0]).stem.lower(), *items[1:3]] == ["uv", "tool", "dir"]
+
+
+@pytest.fixture(autouse=True)
+def no_youtube(monkeypatch):
+    """Any test that would run ytstudio, a `yt_*.py` script or `uv tool dir` fails; other commands run for real.
+
+    `ytstudio_python` answers a fake path, unless the test replaced `subprocess.run` with its own fake (then the real
+    lookup runs against that fake, which is safe)."""
+    real_run = subprocess.run
+    real_python = ytstudio.ytstudio_python
+
+    def guard(argv, *args, **kwargs):
+        if _forbidden(argv):
+            raise AssertionError("test tried to run ytstudio")
+        return real_run(argv, *args, **kwargs)
+
+    def fake_python():
+        if ytstudio.subprocess.run is not guard:
+            return real_python()
+        return FAKE_YTSTUDIO_PYTHON
+
+    monkeypatch.setattr(ytstudio.subprocess, "run", guard)
+    monkeypatch.setattr(ytstudio, "ytstudio_python", fake_python)
+
+
+@pytest.fixture
+def walker_dir_with(tmp_path):
+    """Write `config.yaml` and/or `.env` text into the isolated Walker folder; returns the folder."""
+    home = tmp_path / "_walker"
+
+    def write(config: str | None = None, env: str | None = None) -> Path:
+        home.mkdir(parents=True, exist_ok=True)
+        if config is not None:
+            (home / "config.yaml").write_text(config, encoding="utf-8", newline="\n")
+        if env is not None:
+            (home / ".env").write_text(env, encoding="utf-8", newline="\n")
+        return home
+
+    return write
+
+
+def _port_open(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+@pytest.fixture
+def pg_url():
+    """A fresh database on 127.0.0.1:55432, dropped afterwards; skips when Postgres is not up."""
+    if not _port_open(PG_PORT):
+        pytest.skip(f"no Postgres on 127.0.0.1:{PG_PORT} (Walker's walker-store compose stack)")
+    import psycopg
+
+    name = f"metatube_test_{uuid.uuid4().hex[:10]}"
+    with psycopg.connect(PG_ADMIN, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    try:
+        yield f"postgresql://postgres:walker@127.0.0.1:{PG_PORT}/{name}"
+    finally:
+        with psycopg.connect(PG_ADMIN, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@pytest.fixture
+def blob_conn():
+    """(Azurite connection string, a fresh container name), the container deleted afterwards; skips when Azurite
+    is not up."""
+    if not _port_open(AZURITE_PORT):
+        pytest.skip(f"no Azurite on 127.0.0.1:{AZURITE_PORT} (Walker's walker-store compose stack)")
+    from azure.storage.blob import BlobServiceClient
+
+    name = f"mt{uuid.uuid4().hex[:12]}"
+    svc = BlobServiceClient.from_connection_string(AZURITE)
+    svc.create_container(name)
+    try:
+        yield AZURITE, name
+    finally:
+        svc.delete_container(name)
+
+
+def migrate_walker(url: str) -> None:
+    """Apply Walker's 0001 (the contract's DDL) to the database at `url`."""
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as conn:
+        with conn.transaction():
+            conn.execute(WALKER_0001.read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def configured_store(walker_dir_with, pg_url, blob_conn):
+    """`store: {}` in Walker's config.yaml, its .env naming the test database and container, both schemas migrated."""
+    from metatube_helper.store.rows import PgStore
+
+    conn, container = blob_conn
+    home = walker_dir_with(
+        config="store: {}\n",
+        env=f'WALKER_STORE_URL={pg_url}\nWALKER_BLOB_CONNECTION="{conn}"\nWALKER_BLOB_CONTAINER={container}\n',
+    )
+    store = PgStore(pg_url)
+    try:
+        store.migrate()
+    finally:
+        store.close()
+    migrate_walker(pg_url)
+    return SimpleNamespace(db_url=pg_url, blob_connection=conn, container=container, home=home)
