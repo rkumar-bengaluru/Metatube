@@ -130,7 +130,7 @@ def test_download_checks_sha(blob_conn, tmp_path):
     with pytest.raises(StoreError) as e:
         download(b, bad, tmp_path / "out" / "y.srt")
     assert "video/y.srt" in str(e.value) and "AccountKey" not in str(e.value)
-    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["x.srt"]
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["x.srt"]  # no .part left behind
 
 
 @pytest.mark.docker
@@ -161,6 +161,8 @@ def test_cached_fetch_reuses_cache(blob_conn, tmp_path):
     assert p1 == p2 and len(gets) == 1 and p1.name == f"{f.sha256}.srt"
     assert p1.is_relative_to(blobs_mod.cache_dir()) and p1.parent.name == f.sha256[:2]
     assert str(tmp_path) in str(p1)  # under the isolated METATUBE_CACHE
+    p1.write_bytes(b"1\n00:00:00,000 --> 00:00:01,000\nHI\n")  # same size, changed: fetched again
+    assert cached(Counting(), f, ".srt").read_bytes() == b"1\n00:00:00,000 --> 00:00:01,000\nhi\n" and len(gets) == 2
 
 
 def test_videos_are_never_cached():

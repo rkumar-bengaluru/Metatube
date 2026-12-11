@@ -148,6 +148,16 @@ def test_set_video_id_writes_mirror_file_when_present(env, capsys):
     assert dict(load_sidecar(env.target)) == {"title": "t", "category_id": "28", "video_id": "abcDEF12345"}
 
 
+def test_set_video_id_rerun_repairs_the_mirror_file(env, capsys):
+    present(env)
+    side = {"title": "t", "category_id": "28", "video_id": "abcDEF12345"}
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar=side)
+    write_p(env.target, 'title: t\ncategory_id: "28"\n')  # the file missed the id (a write that failed after commit)
+    code, out = run(capsys, "set-video-id", str(env.target), "abcDEF12345")
+    assert code == 0 and load_sidecar(env.target)["video_id"] == "abcDEF12345"
+    assert rows(env.db_url)["UCa"] == ("abcDEF12345", side)
+
+
 def test_set_video_id_without_row_for_channel_refuses(env, capsys):
     row(env.db_url, "UCb", "ep1", "en", R1)
     code, out = run(capsys, "set-video-id", str(env.target), "abcDEF12345")

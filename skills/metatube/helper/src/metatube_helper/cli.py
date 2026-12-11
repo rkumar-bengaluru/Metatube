@@ -243,7 +243,7 @@ def cmd_set_video_id(a: argparse.Namespace) -> int:
 
 def _write_sidecar_store(a: argparse.Namespace, target: Path, key, ctx) -> int:
     from metatube_helper.channel import ensure_registered
-    from metatube_helper.store.source import get_sidecar, put_sidecar
+    from metatube_helper.store.source import file_video_id, get_sidecar, put_sidecar
 
     channel = ctx.channel
     try:
@@ -254,8 +254,14 @@ def _write_sidecar_store(a: argparse.Namespace, target: Path, key, ctx) -> int:
         result = lint(data)
         if not result.ok:
             return _emit({"errors": result.errors, "warnings": result.warnings}, 1)
-        ensure_registered(ctx.store, channel, _profile())
         file = _mirror_file(a, target, channel)
+        # The file's id is checked here, before the channel is registered (a refused write registers nothing), and
+        # again under the row's lock in put_sidecar; registering must come first, as the row's channel is a key.
+        fid = file_video_id(file)
+        if fid and fid != (got[1] if got and got[1] else data.get("video_id")):
+            raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
+                                   f"{'has ' + got[1] if got and got[1] else 'has none'}; nothing was written")
+        ensure_registered(ctx.store, channel, _profile())
         put_sidecar(ctx, key, channel, data, file)
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
         return _error(str(exc))

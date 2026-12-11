@@ -176,8 +176,9 @@ class StoreProvider:
 
         try:
             return cached(self.ctx.blobs, f, ".srt"), []
-        except StoreError as e:
-            return None, [f"the transcript of run {run.run_id} could not be fetched: {e}"]
+        except (StoreError, OSError) as e:
+            why = str(e) if isinstance(e, StoreError) else f"{type(e).__name__}: {e}"
+            return None, [f"the transcript of run {run.run_id} could not be fetched: {why}"]
 
 
 def candidates(ctx, src: WalkerSource, episode: str | None, lang: str):
@@ -209,7 +210,7 @@ def load_manifest_store(ctx, src: WalkerSource, lang: str, channel: str) -> Mani
             record = PlaylistRecord(title, description, privacy, id=pid, added=list(added or []))
             if kind == "episodes":
                 m.playlist = record
-            else:
+            elif kind == "shorts":
                 m.shorts_playlist = record
     return m
 
@@ -273,7 +274,7 @@ def get_sidecar(ctx, key, channel: str) -> tuple[dict, str | None] | None:
     return (found[0], found[1]) if found else None
 
 
-def _file_id(file: Path | None) -> str | None:
+def file_video_id(file: Path | None) -> str | None:
     if file is None or not file.is_file():
         return None
     vid = load_sidecar(file).get("video_id")
@@ -304,7 +305,7 @@ def put_sidecar(ctx, key, channel: str, data, file: Path | None) -> None:
                 cur.execute("INSERT INTO metatube.yt_video (channel_id, subject, series, episode, lang, run_id, "
                             "short_number, sidecar, video_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                             (*_key_params(channel, key), Jsonb(body), final))
-            fid = _file_id(file)
+            fid = file_video_id(file)
             if fid and fid != final:
                 raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
                                        f"{'has ' + final if final else 'has none'}; nothing was written")
@@ -335,24 +336,23 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
                     raise LiveSidecarError(f"the store's row has video_id {row_id}, not {replace_old}")
                 cur.execute("SELECT set_config('metatube.replace_video_id', %s, true)", (replace_old,))
                 body.pop("uploaded_at", None)
-            elif row_id == video_id:
-                return
-            elif row_id:
+            elif row_id and row_id != video_id:
                 raise LiveSidecarError(f"already has video_id {row_id}")
             body["video_id"] = video_id
-            fid = _file_id(file)
+            fid = file_video_id(file)
             if fid and fid not in (row_id, video_id):
                 raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
                                        f"{'has ' + row_id if row_id else 'has none'}; nothing was written")
-            cur.execute(f"UPDATE metatube.yt_video SET video_id = %s, sidecar = %s, sidecar_updated_at = now() "
-                        f"WHERE {_KEY_WHERE}", (video_id, Jsonb(body), *_key_params(channel, key)))
+            if row_id != video_id or replace_old:  # the same id again: the row stands, the file is still repaired
+                cur.execute(f"UPDATE metatube.yt_video SET video_id = %s, sidecar = %s, sidecar_updated_at = now() "
+                            f"WHERE {_KEY_WHERE}", (video_id, Jsonb(body), *_key_params(channel, key)))
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
     if file is None:
         return
     if not file.is_file():
         write_sidecar(file, body)
-    elif replace_old and _file_id(file) == replace_old:
+    elif replace_old and file_video_id(file) == replace_old:
         replace_video_id(file, video_id, expected_old=replace_old)
     else:
         set_video_id(file, video_id)

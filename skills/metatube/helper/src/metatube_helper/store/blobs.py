@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
 from pathlib import Path
 from typing import Protocol
 
@@ -105,7 +106,9 @@ def download(blobs: Blobs, f, dest: Path) -> Path:
     sha256 before the rename; a mismatch leaves nothing and names the file's `rel_path`."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
+    fd, name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".part", dir=dest.parent)  # two fetchers never collide
+    os.close(fd)
+    part = Path(name)
     try:
         blobs.get(f.blob_key, part)
         if part.stat().st_size != f.bytes or _sha256(part) != f.sha256:
@@ -131,6 +134,6 @@ def cached(blobs: Blobs, f, suffix: str) -> Path:
     if suffix not in CACHEABLE:
         raise ValueError(f"only {', '.join(CACHEABLE)} files are cached, not {suffix!r}")
     path = cache_dir() / "blobs" / "sha256" / f.sha256[:2] / f"{f.sha256}{suffix}"
-    if path.is_file() and path.stat().st_size == f.bytes:
-        return path
+    if path.is_file() and path.stat().st_size == f.bytes and _sha256(path) == f.sha256:
+        return path  # checked again on reuse: a cache file may have been changed since
     return download(blobs, f, path)

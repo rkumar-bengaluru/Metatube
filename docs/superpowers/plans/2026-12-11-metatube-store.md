@@ -41,7 +41,9 @@ Reviewed by the architect on 2026-12-11 (build after edits); the edits are in.
   `SINGLE_KEY` (`"video"`) maps to `episode = ''` in every store read and write, and back on export.
 - Store mode = `store:` present (any mapping, even `{}`) in `<walker dir>/config.yaml`, where `<walker dir>` is
   `$WALKER_HOME` else `~/.walker`, AND the folder is a Walker source (`walker.detect` is `series` or `single`). A
-  plain folder is file mode always; no `store:` is file mode always. In file mode psycopg and azure are never
+  plain folder is file mode always; no `store:` is file mode always. `write-sidecar` and `set-video-id` take a
+  sidecar path, not a source: for them store mode is chosen by the path (`store:` present and the path parses to a
+  `YtKey` under Walker's home); any other path is file mode. In file mode psycopg and azure are never
   imported (`store/settings.py` may be imported to read `config.yaml`; a subprocess test pins it).
 - Secrets: `WALKER_STORE_URL`, `WALKER_BLOB_URL`, `WALKER_BLOB_CONNECTION`, `WALKER_BLOB_CONTAINER` (default
   `walker`) from the environment, else from `<walker dir>/.env`, read exactly as Walker's `read_keys` reads it

@@ -105,6 +105,9 @@ def test_server_label_hides_credentials():
         label = server_label(url)
         assert "4567" not in label and "45" not in label and "admin" not in label, (url, label)
         assert "percent-encode" in label
+    unsafe = server_label("postgresql://admin:4567?x@db.example:5432/walker")
+    for url in ("postgresql://u:p@ss#x@db/w", "postgresql://u:p@ss/x@db.example:5432/w", "postgresql://u:a@b?c@db/w"):
+        assert server_label(url) == unsafe, url
 
 
 def test_redact_hides_authentication_detail():

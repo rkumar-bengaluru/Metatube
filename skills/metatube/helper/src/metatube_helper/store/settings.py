@@ -144,6 +144,10 @@ def server_label(db_url: str) -> str:
     # an unencoded ?, # or / in the password ends the netloc early: the rest of the credentials would show as path
     if ("@" in db_url and "@" not in url.netloc) or (host and host == url.username):
         return unsafe
+    # an '@' in the password with an unencoded #, ? or / after it: the netloc ends early, the host is a fragment
+    rest = db_url.split("://", 1)[-1][len(url.netloc):]
+    if "@" in rest:
+        return unsafe
     if url.scheme not in ("postgres", "postgresql") or not host:
         return "(WALKER_STORE_URL is not a postgresql:// URL)"
     name = url.path.lstrip("/")
