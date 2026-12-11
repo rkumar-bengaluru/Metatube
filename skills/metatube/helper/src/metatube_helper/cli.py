@@ -69,6 +69,8 @@ def _error(message: str, code: int = 1) -> int:
 
 
 _PROFILE: str | None = None  # the leaf's --profile, set by main for this process
+_CHANNEL: str | None = None  # the leaf's --channel (store mode), set by main
+_CTX: dict = {}  # store mode, decided once per command: resolved source folder -> StoreContext | None
 
 
 def _profile() -> str:
@@ -242,9 +244,9 @@ def _possible_duplicates(plan: ytstudio.UploadPlan) -> dict:
 
 def _walker_quota(a: argparse.Namespace, src: WalkerSource, m: Manifest, states: list[EpisodeState]) -> int:
     wanted = ("ready",) if a.mode == "upload" else ("ready", "live")
-    eligible = [s for s in states if s.status in wanted and s.run and s.run.sidecar]
+    eligible = [s for s in states if s.status in wanted and s.run and s.run.has_sidecar]
     # Shorts are updated, never uploaded: those with a sidecar and a video id
-    shorts = 0 if a.mode == "upload" else sum(1 for s in states for x in s.shorts if x.sidecar and x.video_id)
+    shorts = 0 if a.mode == "upload" else sum(1 for s in states for x in s.shorts if x.has_sidecar and x.video_id)
     added = set(m.playlist.added) if m.playlist else set()
     adds = 0 if src.kind == "single" else len([s for s in eligible if not (s.video_id and s.video_id in added)])
     creates = 0 if src.kind == "single" or (m.playlist and m.playlist.id) else 1
@@ -304,8 +306,68 @@ class _SourceError(Exception):
         self.code = code
 
 
+STORE_REFUSAL = "the shared store cannot be used: {}; run metatube-helper store status"
+
+
+def _store_ctx(folder: Path):
+    """The StoreContext of a Walker source in store mode, None in file mode; opened once per command. Raises
+    _SourceError (exit 1) when the store is configured but cannot be used: never a fallback to the files."""
+    key = Path(folder).resolve()
+    if key not in _CTX:
+        from metatube_helper.store.mode import store_for
+
+        try:
+            _CTX[key] = store_for(Path(folder), _profile(), _CHANNEL)
+        except StoreError as exc:
+            raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
+        except RuntimeError as exc:  # the profile's channel could not be told
+            raise _SourceError(str(exc), 1) from None
+    return _CTX[key]
+
+
+def _provider(folder: Path, src: WalkerSource):
+    """`resolve`'s run provider in store mode; None (Walker's folders) in file mode."""
+    ctx = _store_ctx(folder)
+    if ctx is None:
+        return None
+    from metatube_helper.store.source import StoreProvider
+
+    return StoreProvider(ctx, src)
+
+
+def _languages(folder: Path, src: WalkerSource) -> list[str]:
+    """`languages(src)`, and in store mode also the languages the store has runs in."""
+    found = languages(src)
+    ctx = _store_ctx(folder)
+    if ctx is None:
+        return found
+    from metatube_helper.store import walker_read
+    from metatube_helper.store.source import owner_of
+
+    subject, series, _ = owner_of(src, src.episodes[0] if src.episodes else None)
+    try:
+        stored = walker_read.langs(ctx.store, subject, series)
+    except StoreError as exc:
+        raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
+    return found + sorted(x for x in stored if x not in found)
+
+
+def _manifest(folder: Path, src: WalkerSource, lang: str) -> Manifest:
+    """A language's manifest: the store's rows of the command's channel in store mode, else `metatube.yaml`."""
+    ctx = _store_ctx(folder)
+    if ctx is None:
+        return load_manifest(folder, lang)
+    from metatube_helper.store.source import load_manifest_store
+
+    try:
+        return load_manifest_store(ctx, src, lang, ctx.channel)
+    except StoreError as exc:
+        raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
+
+
 def _load_walker(folder: Path, repo: str | None = None, lang: str = "en") -> tuple[WalkerSource, Manifest]:
-    """Load a Walker series/single source and its manifest, or raise _SourceError."""
+    """Load a Walker series/single source and its manifest, or raise _SourceError. In store mode the manifest comes
+    from the store and `metatube.yaml` is neither read nor written."""
     if not folder.is_dir():
         raise _SourceError(f"not a folder: {folder}", 2)
     kind = detect(folder)
@@ -313,6 +375,12 @@ def _load_walker(folder: Path, repo: str | None = None, lang: str = "en") -> tup
         raise _SourceError(f"this is an episode; point me at the series folder: {folder.parent}", 2)
     if kind == "plain":
         raise _SourceError(f"not a Walker series or single-video folder: {folder}", 2)
+    if _store_ctx(folder) is not None:
+        src = load_source(folder)  # the repo from the path, else --repo
+        src.repo_name = src.repo_name or repo
+        if src.repo_name is None:
+            raise _SourceError("repo name unknown; pass --repo <name Walker uses under ~/.walker>", 1)
+        return src, _manifest(folder, src, lang)
     m = load_manifest(folder, lang)
     src = load_source(folder, repo)
     if repo and m.repo != repo:
@@ -330,13 +398,27 @@ def _walker_states(folder: Path, lang: str = "en") -> tuple[WalkerSource, Manife
     if folder.is_dir() and detect(folder) == "plain":
         return None
     src, m = _load_walker(folder, lang=lang)
-    return src, m, resolve(src, m, lang)
+    return src, m, _resolve(folder, src, m, lang)
 
 
-def _walker_context(a: argparse.Namespace):
-    """Returns (src, manifest, None) or (None, None, exit code)."""
+def _resolve(folder: Path, src: WalkerSource, m: Manifest, lang: str = "en") -> list[EpisodeState]:
+    try:
+        return resolve(src, m, lang, _provider(folder, src))
+    except StoreError as exc:
+        raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
+
+
+NOT_IN_STORE_YET = ("{} does not keep its records in the shared store yet; with `store:` in Walker's config.yaml "
+                    "it refuses rather than write metatube.yaml")
+
+
+def _walker_context(a: argparse.Namespace, writes: bool = False):
+    """Returns (src, manifest, None) or (None, None, exit code). `writes`: the command saves the manifest, which
+    store mode does not do yet."""
     try:
         src, m = _load_walker(Path(a.source), getattr(a, "repo", None), getattr(a, "lang", "en"))
+        if writes and _store_ctx(Path(a.source)) is not None:
+            return None, None, _error(NOT_IN_STORE_YET.format(a.command))
     except _SourceError as exc:
         return None, None, _error(str(exc), exc.code)
     return src, m, None
@@ -346,19 +428,27 @@ def cmd_walker_status(a: argparse.Namespace) -> int:
     src, m, code = _walker_context(a)
     if src is None:
         return code
-    states = resolve(src, m)
-    base = video_root(src, "_").parents[1] if src.kind == "series" else video_root(src, None)
-    payload = {"kind": src.kind, "title": src.title, "repo": src.repo_name, "video_root_base": base,
-               "episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)}
-    others = languages(src)[1:]
-    if others:  # only then: an English-only source's answer is as it was before languages
-        payload["languages"] = {lang: _lang_status(src, load_manifest(Path(a.source), lang), lang) for lang in others}
+    folder = Path(a.source)
+    try:
+        states = _resolve(folder, src, m)
+        base = video_root(src, "_").parents[1] if src.kind == "series" else video_root(src, None)
+        payload = {"kind": src.kind, "title": src.title, "repo": src.repo_name, "video_root_base": base,
+                   "episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)}
+        others = _languages(folder, src)[1:]
+        if others:  # only then: an English-only source's answer is as it was before languages
+            payload["languages"] = {lang: _lang_status(folder, src, _manifest(folder, src, lang), lang)
+                                    for lang in others}
+    except _SourceError as exc:
+        return _error(str(exc), exc.code)
+    ctx = _store_ctx(folder)
+    if ctx is not None:
+        payload["store"] = {"channel": ctx.channel, "server": server_label(ctx.settings.db_url)}
     return _emit(payload)
 
 
-def _lang_status(src: WalkerSource, m: Manifest, lang: str) -> dict:
+def _lang_status(folder: Path, src: WalkerSource, m: Manifest, lang: str) -> dict:
     """walker-status' fields for one language other than English: its episodes (each with its Shorts) and playlists."""
-    states = resolve(src, m, lang)
+    states = _resolve(folder, src, m, lang)
     return {"episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)}
 
 
@@ -382,7 +472,7 @@ def _shorts_status(src: WalkerSource, m: Manifest, states: list[EpisodeState]) -
 
 
 def cmd_walker_sync(a: argparse.Namespace) -> int:
-    src, m, code = _walker_context(a)
+    src, m, code = _walker_context(a, writes=True)
     if src is None:
         return code
     states = resolve(src, m, m.lang)
@@ -399,7 +489,7 @@ def cmd_walker_sync(a: argparse.Namespace) -> int:
 
 def _series_context(a: argparse.Namespace):
     """Like _walker_context, but refuses a single Walker video: only a series gets a playlist."""
-    src, m, code = _walker_context(a)
+    src, m, code = _walker_context(a, writes=True)
     if src is not None and src.kind != "series":
         return None, None, _error("playlists are for a Walker series; a single Walker video has none")
     return src, m, code
@@ -726,6 +816,7 @@ def _parser() -> argparse.ArgumentParser:
     leaf(cs, "show").set_defaults(fn=cmd_config)
     c = leaf(cs, "set"); c.add_argument("key"); c.add_argument("value"); c.set_defaults(fn=cmd_config)
     s = leaf(sub, "walker-status"); s.add_argument("source"); s.add_argument("--repo", default=None)
+    s.add_argument("--channel", default=None, help="store mode: the channel whose records to show (UC...)")
     s.set_defaults(fn=cmd_walker_status)
     s = leaf(sub, "walker-sync"); s.add_argument("source"); _lang_arg(s); s.set_defaults(fn=cmd_walker_sync)
     s = leaf(sub, "playlist-draft"); s.add_argument("source")
@@ -760,9 +851,17 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     argv = [f"https://youtu.be/{a}" if _DASH_ID.match(a) else a for a in argv]
     args = _parser().parse_args(argv)
-    global _PROFILE
+    global _PROFILE, _CHANNEL
     _PROFILE = getattr(args, "profile", None)
-    return args.fn(args)
+    _CHANNEL = getattr(args, "channel", None)
+    _CTX.clear()
+    try:
+        return args.fn(args)
+    finally:
+        for ctx in _CTX.values():
+            if ctx is not None:
+                ctx.store.close()
+        _CTX.clear()
 
 
 if __name__ == "__main__":

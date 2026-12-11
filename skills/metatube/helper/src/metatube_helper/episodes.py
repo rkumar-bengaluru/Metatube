@@ -94,20 +94,32 @@ def _decide(
     return "not_rendered", None, None, None, ""
 
 
-def resolve(src: WalkerSource, m: Manifest, lang: str = "en") -> list[EpisodeState]:
-    """Every episode's state in one language (`m` is that language's record)."""
+def resolve(src: WalkerSource, m: Manifest, lang: str = "en", provider=None) -> list[EpisodeState]:
+    """Every episode's state in one language (`m` is that language's record).
+
+    `provider(episode, lang) -> (candidates, shorts, warnings)` replaces the scan of Walker's folders (store mode);
+    when it also has `transcript(run) -> (path, warnings)`, that gives the picked run's transcript when it has no
+    local `.srt`."""
     keys = list(src.episodes) if src.kind == "series" else [SINGLE_KEY]
     states: list[EpisodeState] = []
     for position, key in enumerate(keys, start=1):
         rec = m.episodes.get(key) or EpisodeRecord()
         episode = key if src.kind == "series" else None
         root, stem = video_root(src, episode), expected_stem(src, episode)
-        cands, explainers = find_runs(root, stem, lang)
+        provided: list[str] = []
+        if provider is None:
+            cands, explainers = find_runs(root, stem, lang)
+        else:
+            cands, provided_shorts, provided = provider(episode, lang)
+            explainers = []
         pinned = next((f for f in explainers if rec.pin_run and f.name == rec.pin_run), None)
         if pinned:
             cands = cands + [run_video(pinned, "explainer")]
         status, run, newer, video_id, message = _decide(cands, explainers, rec)
         notes = _note_files(src, key, lang)
+        if run and run.srt is None and provider is not None and hasattr(provider, "transcript"):
+            run.srt, more = provider.transcript(run)
+            provided = provided + more
         transcript = run.srt if run else None
         thin = [p for p in notes + ([transcript] if transcript else []) if is_thin(p)]
         warnings = []
@@ -116,7 +128,10 @@ def resolve(src: WalkerSource, m: Manifest, lang: str = "en") -> list[EpisodeSta
             warnings.append(
                 f"run ids not in Walker's YYYYMMDD-HHMMSS form: {', '.join(odd)}; chose by file time (best effort)"
             )
-        shorts, short_warnings = find_shorts(root, stem, lang)
+        if provider is None:
+            shorts, short_warnings = find_shorts(root, stem, lang)
+        else:
+            shorts, short_warnings = provided_shorts, provided
         states.append(
             EpisodeState(key, position, status, run, newer, video_id, notes, transcript, thin, message,
                          warnings + short_warnings, shorts)
@@ -128,5 +143,7 @@ def walker_entries(states: list[EpisodeState]) -> list[VideoEntry]:
     entries = []
     for s in states:
         for rv in ([s.run] if s.run else []) + [x for x in s.shorts if not x.missing]:
+            if rv.store is not None and not rv.store.present:
+                continue  # a pruned run: nothing here to match by file name
             entries.extend(e for e in discover(rv.folder).videos if e.path == rv.video)
     return entries

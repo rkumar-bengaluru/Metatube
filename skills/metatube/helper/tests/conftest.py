@@ -2,6 +2,7 @@
 ytstudio, ytstudio's Python or `uv tool dir`. Fixtures for the `docker` tests (Walker's walker-store compose stack:
 Postgres on 127.0.0.1:55432, Azurite on 127.0.0.1:51000) skip when the stack is down."""
 
+import os
 import re
 import socket
 import subprocess
@@ -26,15 +27,20 @@ FAKE_YTSTUDIO_PYTHON = Path("/nonexistent/ytstudio-cli/python")
 _YT_SCRIPT = re.compile(r"yt_.*\.py", re.IGNORECASE)
 
 
-# 0.6.1 tests that run the installed ytstudio for real (a dry-run upload): the guard forbids that, so they are
-# skipped here rather than failed; their files are kept as they were.
+# 0.6.1 tests that run the installed ytstudio for real (a dry-run upload): marked `real_ytstudio` here, by name, so
+# their files stay as they were. They run only with METATUBE_REAL_YTSTUDIO=1, and then the guard lets through only
+# `ytstudio videos upload` without --execute.
 REAL_YTSTUDIO_TESTS = {"test_ytstudio_dry_run_accepts_examples"}
+REAL_YTSTUDIO_ENV = "METATUBE_REAL_YTSTUDIO"
 
 
 def pytest_collection_modifyitems(config, items):
-    skip = pytest.mark.skip(reason="runs the real ytstudio; tests never run ytstudio")
+    enabled = os.environ.get(REAL_YTSTUDIO_ENV) == "1"
+    skip = pytest.mark.skip(reason=f"runs the real ytstudio; set {REAL_YTSTUDIO_ENV}=1 to run it")
     for item in items:
         if getattr(item, "originalname", item.name) in REAL_YTSTUDIO_TESTS:
+            item.add_marker(pytest.mark.real_ytstudio)
+        if item.get_closest_marker("real_ytstudio") and not enabled:
             item.add_marker(skip)
 
 
@@ -47,6 +53,15 @@ def isolated_env(tmp_path, monkeypatch):
     for name in SECRET_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(cli, "_PROFILE", None)  # each test starts as a new process
+
+
+def _dry_run_upload(argv) -> bool:
+    """`ytstudio videos upload ...` without --execute: what a `real_ytstudio` test may run."""
+    if isinstance(argv, (str, bytes)):
+        return False
+    items = [str(x) for x in argv]
+    return (len(items) >= 3 and Path(items[0]).stem.lower() == "ytstudio" and items[1:3] == ["videos", "upload"]
+            and "--execute" not in items)
 
 
 def _forbidden(argv) -> bool:
@@ -64,7 +79,7 @@ def _forbidden(argv) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def no_youtube(monkeypatch):
+def no_youtube(monkeypatch, request):
     """Any test that would run ytstudio, a `yt_*.py` script or `uv tool dir` fails; other commands run for real.
 
     `ytstudio_python` answers a fake path, unless the test replaced `subprocess.run` with its own fake (then the real
@@ -72,8 +87,11 @@ def no_youtube(monkeypatch):
     real_run = subprocess.run
     real_python = ytstudio.ytstudio_python
 
+    real_allowed = (request.node.get_closest_marker("real_ytstudio") is not None
+                    and os.environ.get(REAL_YTSTUDIO_ENV) == "1")
+
     def guard(argv, *args, **kwargs):
-        if _forbidden(argv):
+        if _forbidden(argv) and not (real_allowed and _dry_run_upload(argv)):
             raise AssertionError("test tried to run ytstudio")
         return real_run(argv, *args, **kwargs)
 

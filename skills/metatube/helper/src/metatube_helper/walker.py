@@ -2,7 +2,8 @@
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +31,19 @@ class WalkerSource:
 
 
 @dataclass
+class RunStoreInfo:
+    """Where a run stands in the shared store (store mode only): when it started, whether it is synced and present
+    on this machine, whether MetaTube holds a sidecar row for it, where its sidecar file goes, its files' blob keys."""
+    started_at: datetime
+    synced: bool
+    present: bool
+    has_row: bool
+    sidecar_path: Path
+    video_key: str | None
+    srt_key: str | None
+
+
+@dataclass
 class RunVideo:
     run_id: str
     folder: Path
@@ -38,6 +52,14 @@ class RunVideo:
     sidecar: Path | None
     video_id: str | None
     mtime: float
+    store: RunStoreInfo | None = field(default=None, kw_only=True)  # None in file mode (and never serialized then)
+
+    __json_skip__ = ("has_sidecar",)
+
+    @property
+    def has_sidecar(self) -> bool:
+        """A sidecar file beside the video, or (store mode) a sidecar row for it."""
+        return self.sidecar is not None or (self.store is not None and self.store.has_row)
 
 
 @dataclass
@@ -267,7 +289,12 @@ def find_shorts(root: Path, stem: str, lang: str = "en") -> tuple[list[ShortVide
     """The Shorts Walker rendered beside one run, in Walker's order: the newest run with a Short on YouTube, else the
     newest run with a Short. And warnings: a newer render's Shorts left out, two renders with Shorts on YouTube, a
     Short on YouTube whose file is gone."""
-    by_run = [s for run in run_folders(root, lang) if (s := _run_shorts(run, run_stem(run, stem, lang)))]
+    return pick_shorts([s for run in run_folders(root, lang) if (s := _run_shorts(run, run_stem(run, stem, lang)))])
+
+
+def pick_shorts(by_run: list[list[ShortVideo]]) -> tuple[list[ShortVideo], list[str]]:
+    """Of each run's Shorts, those of the newest run with a Short on YouTube, else of the newest run; and the
+    warnings `find_shorts` gives."""
     live = [s for s in by_run if any(x.video_id for x in s)]
     pick = choose_run([s[0] for s in live]) or choose_run([s[0] for s in by_run])
     shorts = next((s for s in by_run if s[0] is pick), [])
@@ -286,12 +313,15 @@ def find_shorts(root: Path, stem: str, lang: str = "en") -> tuple[list[ShortVide
 
 
 def choose_run(cands: list[RunVideo]) -> RunVideo | None:
-    """The newest run: by run id when all ids are Walker timestamps, else by file mtime.
+    """The newest run: by the store's `started_at` (then run id) when every run has store info; else by run id when
+    all ids are Walker timestamps, else by file mtime.
 
     The mtime fallback is best-effort: copies and syncs change mtimes.
     """
     if not cands:
         return None
+    if all(c.store is not None for c in cands):
+        return max(cands, key=lambda c: (c.store.started_at, c.run_id))
     if all(RUN_ID.match(c.run_id) for c in cands):
         return max(cands, key=lambda c: c.run_id)
     return max(cands, key=lambda c: c.mtime)

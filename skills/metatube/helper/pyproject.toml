@@ -25,4 +25,7 @@ packages = ["src/metatube_helper"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["docker: needs the walker-store compose stack"]
+markers = [
+    "docker: needs the walker-store compose stack",
+    "real_ytstudio: runs the installed ytstudio (a dry run only); skipped unless METATUBE_REAL_YTSTUDIO=1",
+]

@@ -135,3 +135,12 @@ def test_settings_import_needs_no_store_libraries():
             "print(bad); sys.exit(1 if bad else 0)")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_real_ytstudio_allowance_is_a_dry_run_upload_only():
+    from conftest import _dry_run_upload
+
+    assert _dry_run_upload(["ytstudio", "videos", "upload", "/x"])
+    assert not _dry_run_upload(["ytstudio", "videos", "upload", "/x", "--execute"])
+    assert not _dry_run_upload(["ytstudio", "videos", "update", "--", "id"])
+    assert not _dry_run_upload("ytstudio videos upload /x")
