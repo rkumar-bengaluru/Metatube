@@ -126,12 +126,25 @@ def test_upload_pruned_run_downloads_to_temp_and_records_id(env, capsys, tmp_pat
     assert not env.run_dir.exists() and out["export"].endswith("metatube.yaml")
 
 
-def test_upload_dry_run_runs_no_execute(env, capsys):
+def test_upload_dry_run_runs_no_execute(env, capsys, tmp_path):
+    from store_seed import blob_key, sha
+
     stored(env)
     row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
     code, out = run(capsys, "upload", str(env.run_dir))
-    assert code == 0 and "--execute" not in env.studio.calls[0] and out["possible_duplicates"] == []
+    # a pruned run's dry run downloads nothing: it says what an upload would fetch
+    assert code == 0 and env.studio.calls == [] and out["possible_duplicates"] == [] and out["upload"] is None
+    assert out["would_download"] == {"blob_key": blob_key(sha(b"the cut")), "bytes": len(b"the cut")}
+    assert out["sidecar"] == SIDE and not (tmp_path / "_cache" / "blobs").exists()
     assert row_of(env)[0] is None
+
+
+def test_upload_dry_run_of_present_run_runs_ytstudio(env, capsys):
+    write_p(env.run_dir / "cube-gs-ep1.mp4", "v")
+    write_p(env.target, 'title: New title\ncategory_id: "28"\n')
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+    code, out = run(capsys, "upload", str(env.run_dir))
+    assert code == 0 and env.studio.calls and "--execute" not in env.studio.calls[0]
 
 
 def test_upload_present_mirror_run_uploads_in_place(env, capsys):

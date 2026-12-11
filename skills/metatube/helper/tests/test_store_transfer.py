@@ -215,8 +215,10 @@ def test_write_sidecar_without_source_reports_skipped_export(env, capsys):
     draft = write_p(env.src.parent / "draft.yaml", sidecar(title="New"))
     code, out = run(capsys, "write-sidecar", str(env.e2 / "cube-gs-ep2.yaml"), "--from", str(draft))
     assert code == 0 and out["export"] == "skipped: pass --source"
+    assert any(w.startswith("no --source: the sidecar file mirrors MetaTube's configured channel_id (UCa)")
+               for w in out["warnings"])
     code, out = run(capsys, "set-video-id", str(env.e2 / "cube-gs-ep2.yaml"), "B2xxxxxxxxx")
-    assert code == 0 and out["export"] == "skipped: pass --source"
+    assert code == 0 and out["export"] == "skipped: pass --source" and len(out["warnings"]) == 1
     code, out = run(capsys, "walker-sync", str(env.src))
     assert code == 1 and out["store"] is True and out["consistent"] is False
     assert "manifest_stale" in {d["kind"] for d in out["differences"]}
@@ -348,3 +350,18 @@ def test_pin_needs_a_store(tmp_path, capsys):
     s = source(tmp_path)
     code, out = run(capsys, "pin", str(s), "ep1", R1, "--repo", "myrepo")
     assert code == 1 and "pin_run" in out["error"]
+
+
+
+def test_store_commands_in_file_mode_save_nothing(tmp_path, capsys):
+    s = source(tmp_path)
+    save_manifest(s, Manifest(repo="old", episodes={"ep1": EpisodeRecord(run_id=R1, video_id="A1xxxxxxxxx")}))
+    before = (s / "metatube.yaml").read_bytes()
+    for argv in (["pin", str(s), "ep1", R1, "--repo", "X"], ["store", "import", str(s), "--repo", "X"],
+                 ["store", "export", str(s), "--repo", "X"], ["analytics", "fetch", str(s), "--repo", "X"],
+                 ["analytics", "report", str(s), "--repo", "X", "--channel", "UCa"]):
+        code, out = run(capsys, *argv)
+        assert code == 1 and "shared store" in out["error"], argv
+    assert (s / "metatube.yaml").read_bytes() == before
+    code, out = run(capsys, "store", "import", str(tmp_path / "myrepo"))
+    assert code == 2 and "not a Walker" in out["error"]

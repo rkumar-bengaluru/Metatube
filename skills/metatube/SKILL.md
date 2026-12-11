@@ -122,8 +122,9 @@ sees runs Walker synced there whose folder this machine no longer has. Plain fol
 - **Pin.** `pin SOURCE EPISODE RUN_ID [--lang L]` publishes that run rather than the latest; in store mode it
   replaces editing `pin_run`.
 - **Analytics.** `analytics fetch SOURCE` (it calls YouTube, so it asks) stores daily numbers, traffic sources and
-  the retention curve of each video on the profile's channel. `analytics report SOURCE` (read-only) gives Markdown
-  with the three largest retention drops and the sentence on screen at each. `scope_error` → the user runs
+  the retention curve of each video on the profile's channel. `analytics report SOURCE` (read-only; it never calls
+  YouTube) gives Markdown with the three largest retention drops and the sentence on screen at each; it needs
+  `--channel UC...` or `channel_id` in `config show`, and refuses otherwise. `scope_error` → the user runs
   `! ytstudio login` again.
 
 ## Guardrails (always)

@@ -41,6 +41,8 @@ def test_sentence_at():
     assert sentence_at(TIMELINE, 30.0) == "Then we run the first job."  # start inclusive, end exclusive
     assert sentence_at(TIMELINE, 100.0) is None
     assert cut_length(TIMELINE) == 100.0 and mmss(42.4) == "0:42" and mmss(125) == "2:05"
+    assert cut_length({**TIMELINE, "total": 112.5}) == 112.5  # the timeline's own total wins (a CTA card after)
+    assert cut_length({**TIMELINE, "total": "x"}) == 100.0
 
 
 def test_sentence_at_other_shape_is_none():
@@ -87,7 +89,7 @@ def test_report_markdown_for_episode_and_short(env, capsys):
     md = out["markdown"]
     assert code == 0 and "## Episode one (abcDEF12345)" in md and "## Short one (shoDEF12345)" in md
     episode, short = md.split("## Short one")
-    assert "- Views: 40" in episode and "- Average view duration: 1:00" in episode
+    assert "- Views (since 2026-12-09): 40" in episode and "- Average view duration: 1:00" in episode
     assert "- Traffic sources: YT_SEARCH 25, SUGGESTED 15" in episode
     assert 'at approx. 0:42 (-35%): "Then we run the first job."' in episode
     assert 'at approx. 1:10 (-5%): "That is all."' in episode
@@ -117,3 +119,12 @@ def test_report_of_other_channel(env, capsys):
 def test_report_never_calls_ytstudio(env, capsys):
     # the conftest guard fails any ytstudio call: the report reads the store only
     assert run(capsys, "analytics", "report", str(env.src))[0] == 0
+
+
+@pytest.mark.docker
+def test_report_needs_a_channel_and_never_asks_youtube(env, capsys):
+    save_config(Config())  # no channel_id
+    code, out = run(capsys, "analytics", "report", str(env.src))
+    assert code == 1 and "--channel" in out["error"] and "channel_id" in out["error"]
+    code, out = run(capsys, "analytics", "report", str(env.src), "--channel", "UCa", "--profile", "other")
+    assert code == 0 and "## Episode one" in out["markdown"]  # another profile: still no YouTube call

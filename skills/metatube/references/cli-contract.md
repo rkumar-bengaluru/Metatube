@@ -173,3 +173,7 @@ above for every write to YouTube, plus three reads:
   the login lacks the YouTube Analytics scope (the user runs `ytstudio login` again).
 - `ytstudio videos show -o json -- <id>`'s `published_at` fills a row's publish time when its sidecar has no
   `uploaded_at`.
+- **Cost of `analytics fetch`.** Per video: two `analytics query` calls and one retention call (YouTube Analytics
+  API, not counted in the Data API's 10,000 units), but each `analytics query` also makes ytstudio call
+  `channels.list` on the Data API (1 unit each), and a row with no publish time costs one `videos show` (1 unit),
+  once. So about 2-3 Data API units per video, plus 1 unit per command for the profile's channel (`yt_channel.py`).

@@ -147,9 +147,16 @@ def _published(ctx, row: dict, run, profile) -> date | None:
                 when = None
     if not _day(when):
         return None
-    with ctx.store.transaction() as cur:
-        cur.execute("UPDATE metatube.yt_video SET published_at = %s::timestamptz WHERE video_id = %s AND "
-                    "published_at IS NULL", (str(when), row["video_id"]))
+    import psycopg
+
+    from metatube_helper.store.rows import plain_error
+
+    try:
+        with ctx.store.transaction() as cur:
+            cur.execute("UPDATE metatube.yt_video SET published_at = %s::timestamptz WHERE video_id = %s AND "
+                        "published_at IS NULL", (str(when), row["video_id"]))
+    except psycopg.Error as e:
+        raise plain_error(e, ctx.profile) from None
     return _day(when)
 
 
@@ -274,7 +281,11 @@ def sentence_at(timeline: dict, seconds: float) -> str | None:
 
 
 def cut_length(timeline: dict) -> float | None:
-    """The end of the timeline's last sentence (a CTA card or a tail after it is not counted)."""
+    """The cut's length: the timeline's `total` when it has one, else the end of its last sentence (a CTA card or a
+    tail after it is then not counted, hence "approx.")."""
+    total = timeline.get("total") if isinstance(timeline, dict) else None
+    if isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0:
+        return float(total)
     found = _sentences(timeline)
     return max((float(s["start"]) + float(s["duration"]) for s in found), default=None) if found else None
 
@@ -288,8 +299,8 @@ def _video_report(ctx, src: WalkerSource, row: dict) -> list[str]:
     vid = row["video_id"]
     title = (row["sidecar"] or {}).get("title") or vid
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT sum(views), sum(minutes) FROM metatube.yt_daily WHERE video_id = %s", (vid,))
-        views, minutes = cur.fetchone()
+        cur.execute("SELECT sum(views), sum(minutes), min(day) FROM metatube.yt_daily WHERE video_id = %s", (vid,))
+        views, minutes, first = cur.fetchone()
         cur.execute("SELECT source, views FROM metatube.yt_traffic WHERE video_id = %s ORDER BY views DESC, source",
                     (vid,))
         traffic = cur.fetchall()
@@ -301,7 +312,7 @@ def _video_report(ctx, src: WalkerSource, row: dict) -> list[str]:
     if views is None:
         return lines + ["No analytics fetched yet: run metatube-helper analytics fetch.", ""]
     avd = f"{mmss(float(minutes) * 60 / views)}" if views and minutes is not None else "unknown"
-    lines += [f"- Views: {views}", f"- Average view duration: {avd}"]
+    lines += [f"- Views (since {first.isoformat()}): {views}", f"- Average view duration: {avd}"]
     if traffic:
         lines.append("- Traffic sources: " + ", ".join(f"{s} {v}" for s, v in traffic))
     if curve is None:

@@ -190,6 +190,14 @@ def _mirror_file(a: argparse.Namespace, target: Path, channel: str) -> Path | No
     return target if channel == mirror and target.parent.is_dir() else None
 
 
+def _mirror_warnings(a: argparse.Namespace) -> list[str]:
+    """Store mode without --source: the file beside the video mirrors MetaTube's configured channel."""
+    if getattr(a, "source", None):
+        return []
+    return [f"no --source: the sidecar file mirrors MetaTube's configured channel_id ({load_config().channel_id}), "
+            "not the channel: of the source's metatube.yaml; pass --source SOURCE"]
+
+
 def _export_after(ctx, source: Path | None, src: WalkerSource | None = None, **kw) -> dict:
     """After a change in store mode: export the source's metatube.yaml when the source is known. A failed export is
     reported, never fatal: the store holds the change (a file export did not write is left untouched)."""
@@ -230,14 +238,15 @@ def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
                 set_row_video_id(ctx, key, ctx.channel, video_id, replace_old=old,
                                  file=_mirror_file(a, sidecar, ctx.channel))
                 return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": ctx.channel,
-                              **_export_after(ctx, _source_arg(a))})
+                              "warnings": _mirror_warnings(a), **_export_after(ctx, _source_arg(a))})
         channel = live_channel(profile).channel_id  # a new id goes to the row of the channel it was uploaded to
         set_row_video_id(ctx, key, channel, video_id, file=_mirror_file(a, sidecar, channel))
     except ChannelMismatch as exc:
         return _error(str(exc))
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
         return _error(str(exc))
-    return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel, **_export_after(ctx, _source_arg(a))})
+    return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel, "warnings": _mirror_warnings(a),
+                  **_export_after(ctx, _source_arg(a))})
 
 
 def cmd_set_video_id(a: argparse.Namespace) -> int:
@@ -298,7 +307,8 @@ def _write_sidecar_store(a: argparse.Namespace, target: Path, key, ctx) -> int:
         put_sidecar(ctx, key, channel, data, file)
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
         return _error(str(exc))
-    return _emit({"sidecar": str(target), "written": True, "warnings": result.warnings + _lang_warnings(target, data),
+    return _emit({"sidecar": str(target), "written": True,
+                  "warnings": result.warnings + _lang_warnings(target, data) + _mirror_warnings(a),
                   "channel": channel, "file_written": file is not None, **_export_after(ctx, _source_arg(a))})
 
 
@@ -423,6 +433,10 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
         if source.sidecar_json(here) != sidecar:
             return _error(f"{target_yaml}: the file differs from its row; run write-sidecar or walker-sync")
     warnings = ["--max does not apply in store mode: one run folder is one upload"] if a.max is not None else []
+    if not a.execute and not video.is_file() and stored is not None:  # a dry run downloads nothing
+        return _emit({**base, "staged": True, "upload": None, "warnings": warnings, "results": [],
+                      "would_download": {"blob_key": stored.blob_key, "bytes": stored.bytes}, "sidecar": sidecar,
+                      **_possible_duplicates(SimpleNamespace(pending=[video]))})
     lock = f"metatube.upload {channel} {key.subject}/{key.series}/{key.episode}/{key.lang}/{key.run_id}"
     with ExitStack() as stack:
         try:
@@ -1065,13 +1079,24 @@ def _store_source(a: argparse.Namespace):
     """(src, ctx) of a Walker source in store mode, or an exit code."""
     folder = Path(a.source)
     try:
+        ctx = _store_needed(folder, f"{a.command} needs the shared store: `store:` in Walker's config.yaml")
         src, _ = _load_walker(folder, getattr(a, "repo", None))
-        ctx = _store_ctx(folder)
     except _SourceError as exc:
         return None, None, _error(str(exc), exc.code)
-    if ctx is None:
-        return None, None, _error(f"{a.command} needs the shared store: `store:` in Walker's config.yaml")
     return src, ctx, None
+
+
+def _store_needed(folder: Path, refusal: str):
+    """The folder's StoreContext; _SourceError when it is not in store mode, raised before anything is read or saved
+    (file mode's _load_walker may save `--repo` into metatube.yaml). A folder that is not a Walker source gets
+    _load_walker's own error."""
+    ctx = _store_ctx(folder)
+    if ctx is None:
+        if folder.is_dir() and detect(folder) in ("series", "single"):
+            raise _SourceError(refusal, 1)
+        _load_walker(folder)  # raises: not a Walker source
+        raise _SourceError(refusal, 1)
+    return ctx
 
 
 def cmd_store_import(a: argparse.Namespace) -> int:
@@ -1113,12 +1138,11 @@ def cmd_pin(a: argparse.Namespace) -> int:
 
     folder = Path(a.source)
     try:
+        ctx = _store_needed(folder, "pin keeps its record in the shared store; without one, set pin_run in "
+                                    "metatube.yaml")
         src, m = _load_walker(folder, getattr(a, "repo", None), a.lang)
-        ctx = _store_ctx(folder)
     except _SourceError as exc:
         return _error(str(exc), exc.code)
-    if ctx is None:
-        return _error("pin keeps its record in the shared store; without one, set pin_run in metatube.yaml")
     key = a.episode if src.kind == "series" else SINGLE_KEY
     if src.kind == "series" and a.episode not in src.episodes:
         return _error(f"no episode {a.episode} in this series")
@@ -1177,6 +1201,12 @@ def cmd_analytics_fetch(a: argparse.Namespace) -> int:
 def cmd_analytics_report(a: argparse.Namespace) -> int:
     from metatube_helper.store import analytics
 
+    global _CHANNEL
+    # the report reads the store only: its channel is given, never asked of YouTube
+    _CHANNEL = a.channel or load_config().channel_id
+    if not _CHANNEL:
+        return _error("analytics report needs a channel: pass --channel UC... or set channel_id with "
+                      "metatube-helper config set channel_id")
     src, ctx, code = _store_source(a)
     if src is None:
         return code
@@ -1322,7 +1352,7 @@ def _parser() -> argparse.ArgumentParser:
 _DASH_ID = re.compile(r"^-[A-Za-z0-9_][A-Za-z0-9_-]{9}$")
 
 
-_VALUED = {"--profile", "--days", "--lang", "--channel", "--repo"}
+_VALUED = {"--profile", "--days", "--lang", "--repo"}  # analytics fetch's options that take a value
 
 
 def _analytics_default(argv: list[str]) -> list[str]:

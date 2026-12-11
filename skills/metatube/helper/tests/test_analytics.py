@@ -88,6 +88,7 @@ def test_analytics_bare_source_means_fetch(monkeypatch, capsys, tmp_path):
     assert cli.main(["analytics", s]) == 0 and cli.main(["analytics", "--profile", "p", s]) == 0
     assert cli.main(["analytics", "fetch", "--days", "7", s]) == 0
     assert seen == [("fetch", None, s), ("fetch", "p", s), ("fetch", None, s)]
+    assert cli._analytics_default(["analytics", "--channel", s]) == ["analytics", "fetch", "--channel", s]
 
 
 @pytest.fixture
@@ -168,3 +169,26 @@ def test_retention_passes_dash_id_after_double_dash(env, capsys):
     assert run(capsys, "analytics", str(env.src))[0] == 0
     ret = next(c for c in env.yt.calls if c[0] == "yt_analytics.py")
     assert ret[-2:] == ["--", "-bcDEF12345"]
+
+
+@pytest.mark.docker
+def test_published_update_refused_is_a_plain_error(env, capsys, monkeypatch):
+    from contextlib import contextmanager
+
+    from metatube_helper.store.rows import PgStore
+
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar={"title": "t"})
+
+    class FailingCursor:
+        def execute(self, sql, *a, **k):
+            raise psycopg.errors.InsufficientPrivilege("permission denied for table yt_video")
+
+    @contextmanager
+    def failing(self):
+        yield FailingCursor()
+
+    monkeypatch.setattr(PgStore, "transaction", failing)
+    code, out = run(capsys, "analytics", str(env.src))
+    [v] = out["videos"]
+    assert code == 1 and v["status"] == "failed" and v["detail"]
+    assert "permission denied" not in v["detail"]  # plain_error names the class, never the server's message
