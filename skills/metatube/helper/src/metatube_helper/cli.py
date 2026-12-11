@@ -13,7 +13,7 @@ from typing import Any
 from ruamel.yaml import YAML, YAMLError
 
 from metatube_helper import ytstudio
-from metatube_helper.channel import live_channel
+from metatube_helper.channel import ChannelMismatch, live_channel
 from metatube_helper.config import config_path, default_mode, load_config, save_config, set_value
 from metatube_helper.discover import discover, to_jsonable
 from metatube_helper.episodes import EpisodeState, resolve, walker_entries
@@ -659,17 +659,10 @@ def _resolve(folder: Path, src: WalkerSource, m: Manifest, lang: str = "en") -> 
         raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
 
 
-NOT_IN_STORE_YET = ("{} does not keep its records in the shared store yet; with `store:` in Walker's config.yaml "
-                    "it refuses rather than write metatube.yaml")
-
-
-def _walker_context(a: argparse.Namespace, writes: bool = False):
-    """Returns (src, manifest, None) or (None, None, exit code). `writes`: the command saves the manifest, which
-    store mode does not do yet."""
+def _walker_context(a: argparse.Namespace):
+    """Returns (src, manifest, None) or (None, None, exit code)."""
     try:
         src, m = _load_walker(Path(a.source), getattr(a, "repo", None), getattr(a, "lang", "en"))
-        if writes and _store_ctx(Path(a.source)) is not None:
-            return None, None, _error(NOT_IN_STORE_YET.format(a.command))
     except _SourceError as exc:
         return None, None, _error(str(exc), exc.code)
     return src, m, None
@@ -749,11 +742,46 @@ def cmd_walker_sync(a: argparse.Namespace) -> int:
 
 
 def _series_context(a: argparse.Namespace):
-    """Like _walker_context, but refuses a single Walker video: only a series gets a playlist."""
-    src, m, code = _walker_context(a, writes=True)
+    """Like _walker_context, but refuses a single Walker video: only a series gets a playlist. In store mode the
+    manifest is the profile's live channel's: playlists are created and filled on that channel only."""
+    global _CHANNEL
+    try:
+        ctx = _store_ctx(Path(a.source))  # the store first: when it cannot be used, nothing asks YouTube
+        if ctx is not None:
+            _CHANNEL = ctx.channel = live_channel(_profile()).channel_id
+    except _SourceError as exc:
+        return None, None, _error(str(exc), exc.code)
+    except RuntimeError as exc:
+        return None, None, _error(str(exc))
+    src, m, code = _walker_context(a)
     if src is not None and src.kind != "series":
         return None, None, _error("playlists are for a Walker series; a single Walker video has none")
     return src, m, code
+
+
+def _save_manifest(a: argparse.Namespace, src: WalkerSource, m: Manifest) -> dict:
+    """Save a playlist command's manifest: metatube.yaml in file mode ({}); in store mode the live channel's rows,
+    then an export (its result returned). StoreError when the store refuses the write."""
+    ctx = _store_ctx(Path(a.source))
+    if ctx is None:
+        save_manifest(Path(a.source), m)
+        return {}
+    from metatube_helper.channel import ensure_registered, require_channel
+    from metatube_helper.store.source import save_manifest_store
+
+    require_channel(ctx.channel, _profile(), ctx.titles)
+    ensure_registered(ctx.store, ctx.channel, _profile())
+    save_manifest_store(ctx, src, m, ctx.channel)
+    return _export_after(ctx, Path(a.source), src)
+
+
+def _require_live(a: argparse.Namespace) -> None:
+    """Store mode: ChannelMismatch unless the profile is on the manifest's channel (always so via _series_context)."""
+    ctx = _store_ctx(Path(a.source))
+    if ctx is not None:
+        from metatube_helper.channel import require_channel
+
+        require_channel(ctx.channel, _profile(), ctx.titles)
 
 
 def _known_ids(m: Manifest, states: list[EpisodeState]) -> set[str]:
@@ -813,8 +841,11 @@ def cmd_playlist_draft(a: argparse.Namespace) -> int:
     old = getattr(m, attr)
     setattr(m, attr, PlaylistRecord(title, description, privacy,
                                     id=old.id if old else None, added=list(old.added) if old else []))
-    save_manifest(Path(a.source), m)
-    return _emit({attr: getattr(m, attr), "written": True})
+    try:
+        saved = _save_manifest(a, src, m)
+    except (StoreError, RuntimeError, ChannelMismatch) as exc:
+        return _error(str(exc))
+    return _emit({attr: getattr(m, attr), "written": True, **saved})
 
 
 def _run_adds(playlist_id: str, plan: list[tuple[str, str, int]], t: _Target) -> list[dict]:
@@ -857,7 +888,9 @@ def cmd_playlist(a: argparse.Namespace) -> int:
     t = _target(a.shorts, src, m, states)
     if a.shorts and not t.videos and not pl.id:  # no live Short: nothing to add, so no empty playlist either
         return _emit({"playlist_id": None, "create": None, "adds": [], "executed": a.execute})
+    saved: dict = {}
     try:
+        _require_live(a)
         create = None
         if not pl.id:
             same = [p for p in list_playlists(_profile()) if same_title(p.title, pl.title)]
@@ -885,7 +918,7 @@ def cmd_playlist(a: argparse.Namespace) -> int:
                     return _emit({"error": f"{exc}; the playlist may have been created: find it in Studio and "
                                            f"run {adopt} with its id", **create}, 1)
                 pl.added = []
-                save_manifest(Path(a.source), m)  # recorded before any add, so a failure can't orphan it
+                saved = _save_manifest(a, src, m)  # recorded before any add, so a failure can't orphan it
         items = playlist_items(pl.id, _profile()) if pl.id else []
         if a.execute:  # already in it (an add that timed out but went through, or one added by hand): recorded
             there = {i.video_id for i in items}
@@ -899,13 +932,13 @@ def cmd_playlist(a: argparse.Namespace) -> int:
             return _emit({"playlist_id": pl.id, "create": create, "adds": adds, "executed": False})
         results = _run_adds(pl.id, plan, t)
         present = {i.video_id for i in playlist_items(pl.id, _profile())} if results else set()
-    except RuntimeError as exc:
+        pl.added += [r["video_id"] for r in results if r["video_id"] in present and r["video_id"] not in pl.added]
+        saved = _save_manifest(a, src, m)
+    except (StoreError, RuntimeError, ChannelMismatch) as exc:
         return _error(str(exc))
-    pl.added += [r["video_id"] for r in results if r["video_id"] in present and r["video_id"] not in pl.added]
-    save_manifest(Path(a.source), m)
     not_added = [r for r in results if r["video_id"] not in present]
     return _emit({"playlist_id": pl.id, "create": create, "adds": results, "added": pl.added,
-                  "not_added": not_added, "executed": True}, 1 if not_added else 0)
+                  "not_added": not_added, "executed": True, **saved}, 1 if not_added else 0)
 
 
 def cmd_playlist_adopt(a: argparse.Namespace) -> int:
@@ -927,11 +960,15 @@ def cmd_playlist_adopt(a: argparse.Namespace) -> int:
     except RuntimeError as exc:
         return _error(str(exc))
     flagged = flag_items(its, t.known, t.title_test)
+    saved: dict = {}
     if a.confirm:
         pl.id = a.playlist_id
         pl.added = [i.video_id for i in its if i.video_id in t.known]
-        save_manifest(Path(a.source), m)
-    return _emit({"playlist_id": a.playlist_id, "items": its, "flagged": flagged, "adopted": a.confirm})
+        try:
+            saved = _save_manifest(a, src, m)
+        except (StoreError, RuntimeError, ChannelMismatch) as exc:
+            return _error(str(exc))
+    return _emit({"playlist_id": a.playlist_id, "items": its, "flagged": flagged, "adopted": a.confirm, **saved})
 
 
 def _store_settings():
