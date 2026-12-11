@@ -356,3 +356,40 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
         replace_video_id(file, video_id, expected_old=replace_old)
     else:
         set_video_id(file, video_id)
+
+
+def save_manifest_store(ctx, src: WalkerSource, m: Manifest, channel: str) -> None:
+    """Write a language's pins (`yt_pin`) and playlists (`yt_playlist`) for one channel. Never a video id: those
+    change only through `put_sidecar` and `set_row_video_id`. The channel must be registered."""
+    import psycopg
+
+    subject = str(src.repo_name)
+    series = str(src.series_name) if src.kind == "series" else ""
+    try:
+        with ctx.store.transaction() as cur:
+            for key, rec in m.episodes.items():
+                episode = "" if src.kind == "single" else key
+                cur.execute("SELECT 1 FROM metatube.yt_pin WHERE channel_id = %s AND subject = %s AND series = %s "
+                            "AND episode = %s AND lang = %s", (channel, subject, series, episode, m.lang))
+                if cur.fetchone() is None and not rec.pin_run and not rec.blank_caption:
+                    continue
+                cur.execute("INSERT INTO metatube.yt_pin (channel_id, subject, series, episode, lang, pin_run, "
+                            "blank_caption) VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                            "ON CONFLICT (channel_id, subject, series, episode, lang) DO UPDATE SET "
+                            "pin_run = EXCLUDED.pin_run, blank_caption = EXCLUDED.blank_caption",
+                            (channel, subject, series, episode, m.lang, rec.pin_run, bool(rec.blank_caption)))
+            if src.kind == "series":
+                for kind, record in (("episodes", m.playlist), ("shorts", m.shorts_playlist)):
+                    if record is None:
+                        continue
+                    cur.execute("INSERT INTO metatube.yt_playlist (channel_id, subject, series, lang, kind, "
+                                "playlist_id, title, description, privacy, added) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                                "ON CONFLICT (channel_id, subject, series, lang, kind) DO UPDATE SET "
+                                "playlist_id = EXCLUDED.playlist_id, title = EXCLUDED.title, "
+                                "description = EXCLUDED.description, privacy = EXCLUDED.privacy, "
+                                "added = EXCLUDED.added",
+                                (channel, subject, series, m.lang, kind, record.id, record.title,
+                                 record.description, record.privacy, Jsonb(list(record.added))))
+    except psycopg.Error as e:
+        raise plain_error(e, ctx.profile) from None

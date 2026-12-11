@@ -16,7 +16,7 @@ from metatube_helper.channel import live_channel
 from metatube_helper.config import config_path, default_mode, load_config, save_config, set_value
 from metatube_helper.discover import discover, to_jsonable
 from metatube_helper.episodes import EpisodeState, resolve, walker_entries
-from metatube_helper.manifest import Manifest, PlaylistRecord, load_manifest, save_manifest, sync_ids
+from metatube_helper.manifest import SINGLE_KEY, Manifest, PlaylistRecord, load_manifest, save_manifest, sync_ids
 from metatube_helper.match import match_videos, parse_video_ref
 from metatube_helper.playlists import (
     episode_videos,
@@ -36,7 +36,16 @@ from metatube_helper.sidecars import (
     set_video_id,
     write_sidecar,
 )
-from metatube_helper.walker import LANG, WalkerSource, detect, languages, load_source, video_root, youtube_language
+from metatube_helper.walker import (
+    LANG,
+    RUN_ID,
+    WalkerSource,
+    detect,
+    languages,
+    load_source,
+    video_root,
+    youtube_language,
+)
 from metatube_helper.ytstudio import (
     PINNED_VERSION,
     SAFE_UPLOADS_PER_DAY,
@@ -179,6 +188,27 @@ def _mirror_file(a: argparse.Namespace, target: Path, channel: str) -> Path | No
     return target if channel == mirror and target.parent.is_dir() else None
 
 
+def _export_after(ctx, source: Path | None, src: WalkerSource | None = None) -> dict:
+    """After a change in store mode: export the source's metatube.yaml when the source is known. A failed export is
+    reported, never fatal: the store holds the change."""
+    if source is None:
+        return {"export": "skipped: pass --source"}
+    from metatube_helper.store.transfer import export
+
+    try:
+        if src is None:
+            src = load_source(Path(source))
+            if src.repo_name is None:
+                raise StoreError(f"repo name unknown for {source}")
+        return {"export": str(export(ctx, Path(source), src))}
+    except (StoreError, OSError) as exc:
+        return {"export_error": str(exc) if isinstance(exc, StoreError) else f"{type(exc).__name__}: {exc}"}
+
+
+def _source_arg(a: argparse.Namespace) -> Path | None:
+    return Path(a.source) if getattr(a, "source", None) else None
+
+
 def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
     from metatube_helper.channel import ChannelMismatch, require_channel
     from metatube_helper.store.source import get_sidecar, set_row_video_id
@@ -197,14 +227,15 @@ def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
                     return _error(f"current video {old} {state}; refusing to replace it")
                 set_row_video_id(ctx, key, ctx.channel, video_id, replace_old=old,
                                  file=_mirror_file(a, sidecar, ctx.channel))
-                return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": ctx.channel})
+                return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": ctx.channel,
+                              **_export_after(ctx, _source_arg(a))})
         channel = live_channel(profile).channel_id  # a new id goes to the row of the channel it was uploaded to
         set_row_video_id(ctx, key, channel, video_id, file=_mirror_file(a, sidecar, channel))
     except ChannelMismatch as exc:
         return _error(str(exc))
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
         return _error(str(exc))
-    return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel})
+    return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel, **_export_after(ctx, _source_arg(a))})
 
 
 def cmd_set_video_id(a: argparse.Namespace) -> int:
@@ -266,7 +297,7 @@ def _write_sidecar_store(a: argparse.Namespace, target: Path, key, ctx) -> int:
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
         return _error(str(exc))
     return _emit({"sidecar": str(target), "written": True, "warnings": result.warnings + _lang_warnings(target, data),
-                  "channel": channel, "file_written": file is not None})
+                  "channel": channel, "file_written": file is not None, **_export_after(ctx, _source_arg(a))})
 
 
 def cmd_write_sidecar(a: argparse.Namespace) -> int:
@@ -574,9 +605,19 @@ def _shorts_status(src: WalkerSource, m: Manifest, states: list[EpisodeState]) -
 
 
 def cmd_walker_sync(a: argparse.Namespace) -> int:
-    src, m, code = _walker_context(a, writes=True)
+    src, m, code = _walker_context(a)
     if src is None:
         return code
+    ctx = _store_ctx(Path(a.source))
+    if ctx is not None:  # the store is the record: only report how the files differ from it
+        from metatube_helper.store.transfer import check
+
+        try:
+            differences = check(ctx, Path(a.source), src, a.lang)
+        except StoreError as exc:
+            return _error(STORE_REFUSAL.format(exc))
+        return _emit({"store": True, "consistent": not differences, "differences": differences},
+                     1 if differences else 0)
     states = resolve(src, m, m.lang)
     # a `disagreement` state that still has a run is the manifest-vs-sidecar clash; sync_ids reports it
     live = {s.key: (s.run.run_id, s.run.video_id) for s in states
@@ -839,6 +880,76 @@ def cmd_channel_list(a: argparse.Namespace) -> int:
     return _emit({"channels": [{"channel_id": k, "title": v} for k, v in rows.items()]})
 
 
+def _store_source(a: argparse.Namespace):
+    """(src, ctx) of a Walker source in store mode, or an exit code."""
+    folder = Path(a.source)
+    try:
+        src, _ = _load_walker(folder, getattr(a, "repo", None))
+        ctx = _store_ctx(folder)
+    except _SourceError as exc:
+        return None, None, _error(str(exc), exc.code)
+    if ctx is None:
+        return None, None, _error(f"{a.command} needs the shared store: `store:` in Walker's config.yaml")
+    return src, ctx, None
+
+
+def cmd_store_import(a: argparse.Namespace) -> int:
+    from metatube_helper.store.transfer import apply_import, plan_import
+
+    src, ctx, code = _store_source(a)
+    if src is None:
+        return code
+    try:
+        items = plan_import(ctx, Path(a.source), src, ctx.channel)
+        if not a.execute:
+            return _emit({"items": items, "executed": False})
+        inserted = apply_import(ctx, items)
+    except (StoreError, RuntimeError) as exc:
+        return _error(str(exc))
+    return _emit({"items": items, "executed": True, "inserted": inserted, **_export_after(ctx, Path(a.source), src)})
+
+
+def cmd_store_export(a: argparse.Namespace) -> int:
+    from metatube_helper.store.transfer import export
+
+    src, ctx, code = _store_source(a)
+    if src is None:
+        return code
+    try:
+        return _emit({"path": str(export(ctx, Path(a.source), src))})
+    except (StoreError, OSError) as exc:
+        return _error(str(exc))
+
+
+def cmd_pin(a: argparse.Namespace) -> int:
+    from metatube_helper.channel import ensure_registered
+    from metatube_helper.manifest import EpisodeRecord
+    from metatube_helper.store.source import save_manifest_store
+
+    folder = Path(a.source)
+    try:
+        src, m = _load_walker(folder, getattr(a, "repo", None), a.lang)
+        ctx = _store_ctx(folder)
+    except _SourceError as exc:
+        return _error(str(exc), exc.code)
+    if ctx is None:
+        return _error("pin keeps its record in the shared store; without one, set pin_run in metatube.yaml")
+    key = a.episode if src.kind == "series" else SINGLE_KEY
+    if src.kind == "series" and a.episode not in src.episodes:
+        return _error(f"no episode {a.episode} in this series")
+    if not RUN_ID.match(a.run_id):
+        return _error(f"{a.run_id} is not a Walker run id (YYYYMMDD-HHMMSS)")
+    rec = m.episodes.setdefault(key, EpisodeRecord())
+    rec.pin_run = a.run_id
+    try:
+        ensure_registered(ctx.store, ctx.channel, _profile())
+        save_manifest_store(ctx, src, m, ctx.channel)
+    except (StoreError, RuntimeError) as exc:
+        return _error(str(exc))
+    return _emit({"episode": key, "lang": a.lang, "pin_run": a.run_id, "channel": ctx.channel,
+                  **_export_after(ctx, folder, src)})
+
+
 def _schema_status(found: tuple[int, int] | None, problem) -> dict:
     out: dict = {"version": found[0] if found else None, "compat": found[1] if found else None}
     issue = problem(found)
@@ -912,9 +1023,12 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--channel", default=None, help="store mode: the channel this sidecar is for (UC...)")
     s.set_defaults(fn=cmd_write_sidecar)
     s = leaf(sub, "update"); s.add_argument("sidecar"); s.add_argument("--execute", action="store_true")
+    s.add_argument("--source", default=None, help="store mode: the Walker source, exported after the change")
     s.set_defaults(fn=cmd_update)
     s = leaf(sub, "upload"); s.add_argument("folder"); s.add_argument("--execute", action="store_true")
-    s.add_argument("--max", type=int, default=None); s.set_defaults(fn=cmd_upload)
+    s.add_argument("--max", type=int, default=None)
+    s.add_argument("--source", default=None, help="store mode: the Walker source, exported after the change")
+    s.set_defaults(fn=cmd_upload)
     s = leaf(sub, "quota"); s.add_argument("folder")
     s.add_argument("--mode", choices=["update", "upload"], required=True); _lang_arg(s); s.set_defaults(fn=cmd_quota)
     s = sub.add_parser("config"); cs = s.add_subparsers(dest="action", required=True)
@@ -940,6 +1054,16 @@ def _parser() -> argparse.ArgumentParser:
     st = s.add_subparsers(dest="action", required=True)
     leaf(st, "migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)
     leaf(st, "status", help="the store's schemas, container and channels").set_defaults(fn=cmd_store_status)
+    c = leaf(st, "import", help="a Walker source's metatube.yaml and sidecar files into the store (dry run)")
+    c.add_argument("source"); c.add_argument("--execute", action="store_true")
+    c.add_argument("--channel", default=None, help="the channel of a file without `channel:`")
+    c.add_argument("--repo", default=None); c.set_defaults(fn=cmd_store_import)
+    c = leaf(st, "export", help="write a Walker source's metatube.yaml from the store")
+    c.add_argument("source"); c.add_argument("--channel", default=None); c.add_argument("--repo", default=None)
+    c.set_defaults(fn=cmd_store_export)
+    s = leaf(sub, "pin", help="store mode: publish this run for the episode rather than the latest")
+    s.add_argument("source"); s.add_argument("episode"); s.add_argument("run_id"); _lang_arg(s)
+    s.add_argument("--channel", default=None); s.add_argument("--repo", default=None); s.set_defaults(fn=cmd_pin)
     s = sub.add_parser("channel", help="the YouTube channels registered in the shared store")
     ch = s.add_subparsers(dest="action", required=True)
     leaf(ch, "register", help="register the profile's channel").set_defaults(fn=cmd_channel_register)
