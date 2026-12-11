@@ -1174,6 +1174,18 @@ def cmd_analytics_fetch(a: argparse.Namespace) -> int:
     return _emit(payload, 1 if any(v["status"] == "failed" for v in videos) else 0)
 
 
+def cmd_analytics_report(a: argparse.Namespace) -> int:
+    from metatube_helper.store import analytics
+
+    src, ctx, code = _store_source(a)
+    if src is None:
+        return code
+    try:
+        return _emit({"markdown": analytics.report(ctx, src, ctx.channel, a.lang)})
+    except StoreError as exc:
+        return _error(str(exc))
+
+
 def _schema_status(found: tuple[int, int] | None, problem) -> dict:
     out: dict = {"version": found[0] if found else None, "compat": found[1] if found else None}
     issue = problem(found)
@@ -1280,6 +1292,10 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("source"); c.add_argument("--days", type=int, default=28)
     c.add_argument("--lang", default=None, help="one language only (default: all)")
     c.add_argument("--repo", default=None); c.set_defaults(fn=cmd_analytics_fetch)
+    c = leaf(an, "report", help="Markdown from the store, with the sentence on screen at each drop; read-only")
+    c.add_argument("source"); c.add_argument("--channel", default=None)
+    c.add_argument("--lang", default=None, help="one language only (default: all)")
+    c.add_argument("--repo", default=None); c.set_defaults(fn=cmd_analytics_report)
     s = sub.add_parser("store", help="the shared store (Walker's Postgres + Azure Blob)")
     st = s.add_subparsers(dest="action", required=True)
     leaf(st, "migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)

@@ -1,5 +1,6 @@
 """YouTube analytics of a Walker source's videos: `fetch` (from YouTube into `yt_daily`, `yt_traffic` and
-`yt_retention`).
+`yt_retention`) and `report` (Markdown from those tables, read-only, with the sentence on screen at each drop of the
+retention curve).
 
 Daily numbers and traffic sources come from `ytstudio analytics query -o json --raw` (a JSON list of records keyed by
 column name); the retention curve from `yt_analytics.py` under ytstudio's Python (its dimension is not in ytstudio's
@@ -238,3 +239,99 @@ def fetch(ctx, src: WalkerSource, lang: str | None, days: int, today: date, run,
         except (StoreError, ValueError, KeyError) as e:
             out.append({**base, "status": "failed", "detail": str(e) or type(e).__name__})
     return out, scope
+
+
+# -- report ---------------------------------------------------------------------------------------------------------
+
+def drops(points: list[list[float]], n: int = 3) -> list[tuple[float, float]]:
+    """The `n` largest falls of audience_watch_ratio between consecutive points, as (ratio where it fell, fall):
+    largest first, ties by the earlier ratio."""
+    falls = [(float(b[0]), float(a[1]) - float(b[1])) for a, b in zip(points, points[1:])]
+    falls = [f for f in falls if f[1] > 0]
+    return sorted(falls, key=lambda f: (-round(f[1], 12), f[0]))[:n]
+
+
+def _sentences(timeline) -> list[dict] | None:
+    try:
+        found = [s for scene in timeline["scenes"] for s in scene["sentences"]]
+        for s in found:
+            float(s["start"]), float(s["duration"]), str(s["text"])
+        return found
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def sentence_at(timeline: dict, seconds: float) -> str | None:
+    """The sentence on screen at `seconds`: its [start, start + duration) holds it. None for another shape."""
+    found = _sentences(timeline)
+    if found is None:
+        return None
+    for s in found:
+        start = float(s["start"])
+        if start <= seconds < start + float(s["duration"]):
+            return str(s["text"])
+    return None
+
+
+def cut_length(timeline: dict) -> float | None:
+    """The end of the timeline's last sentence (a CTA card or a tail after it is not counted)."""
+    found = _sentences(timeline)
+    return max((float(s["start"]) + float(s["duration"]) for s in found), default=None) if found else None
+
+
+def mmss(seconds: float) -> str:
+    total = int(round(seconds))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def _video_report(ctx, src: WalkerSource, row: dict) -> list[str]:
+    vid = row["video_id"]
+    title = (row["sidecar"] or {}).get("title") or vid
+    with ctx.store.snapshot() as cur:
+        cur.execute("SELECT sum(views), sum(minutes) FROM metatube.yt_daily WHERE video_id = %s", (vid,))
+        views, minutes = cur.fetchone()
+        cur.execute("SELECT source, views FROM metatube.yt_traffic WHERE video_id = %s ORDER BY views DESC, source",
+                    (vid,))
+        traffic = cur.fetchall()
+        cur.execute("SELECT points FROM metatube.yt_retention WHERE video_id = %s ORDER BY fetched_at DESC, id DESC "
+                    "LIMIT 1", (vid,))
+        curve = cur.fetchone()
+    lines = [f"## {title} ({vid})", ""]
+    views = int(views) if views is not None else None  # sum(bigint) is numeric
+    if views is None:
+        return lines + ["No analytics fetched yet: run metatube-helper analytics fetch.", ""]
+    avd = f"{mmss(float(minutes) * 60 / views)}" if views and minutes is not None else "unknown"
+    lines += [f"- Views: {views}", f"- Average view duration: {avd}"]
+    if traffic:
+        lines.append("- Traffic sources: " + ", ".join(f"{s} {v}" for s, v in traffic))
+    if curve is None:
+        return lines + ["- Retention: " + NO_CURVE, ""]
+    key = YtKey(*_owner(src), row["episode"], row["lang"], row["run_id"], None)
+    timeline = walker_read.timeline(ctx.store, key) if row["run_id"] else None
+    span = None
+    if row["short_number"] is not None and row["run_id"]:
+        run = next((r for r in walker_read.runs(ctx.store, key.subject, key.series, key.episode, key.lang)
+                    if r.key.run_id == key.run_id), None)
+        short = next((s for s in (run.shorts if run else []) if s.number == row["short_number"]), None)
+        if short and short.start is not None and short.end is not None:
+            span = (float(short.start), float(short.end) - float(short.start))
+    length = cut_length(timeline) if timeline is not None and row["short_number"] is None else None
+    lines.append("- Largest drops:")
+    for ratio, fall in drops(curve[0]):
+        at = span[0] + ratio * span[1] if span else (ratio * length if length else None)
+        said = sentence_at(timeline, at) if (timeline is not None and at is not None) else None
+        where = f"at approx. {mmss(at)}" if at is not None else f"at {ratio:.0%} of the video"
+        lines.append(f"  - {where} (-{round(fall * 100)}%): " + (f'"{said}"' if said else "sentence unknown"))
+    return lines + [""]
+
+
+def report(ctx, src: WalkerSource, channel: str, lang: str | None) -> str:
+    subject, series = _owner(src)
+    title = ctx.titles.get(channel, channel)
+    lines = [f"# Analytics: {subject}{'/' + series if series else ''} on {title} ({channel})", ""]
+    rows = video_rows(ctx, src, lang, channel)
+    if not rows:
+        return "\n".join(lines + ["No videos with an id on this channel.", ""])
+    for row in rows:
+        lines += _video_report(ctx, src, row)
+    return "\n".join(lines)
