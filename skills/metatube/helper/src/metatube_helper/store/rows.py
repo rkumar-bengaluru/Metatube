@@ -103,7 +103,9 @@ class PgStore:
             import psycopg
 
             try:
-                conn = psycopg.connect(self.url, connect_timeout=10)
+                # keepalives: a connection held across a long upload (its advisory lock) is noticed when it dies
+                conn = psycopg.connect(self.url, connect_timeout=10, keepalives=1, keepalives_idle=30,
+                                       keepalives_interval=10, keepalives_count=3)
             except psycopg.Error as e:
                 # the message can carry the URL's host, user or password: name the variable, not the value
                 raise StoreError("cannot connect to the shared store's database: check WALKER_STORE_URL, the network "
@@ -156,6 +158,12 @@ class PgStore:
     def try_lock(self, name: str) -> bool:
         """A session advisory lock on `name` (held until `unlock` or the connection closes); False when taken."""
         return bool(self._read(lambda c: c.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (name,)).fetchone()[0]))
+
+    def holds_lock(self, name: str) -> bool:
+        """True while this session still holds `try_lock`'s lock on `name` (a dropped connection lets go of it)."""
+        sql = ("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND "
+               "granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = hashtext(%s)::bigint)")
+        return bool(self._read(lambda c: c.execute(sql, (name,)).fetchone()[0]))
 
     def unlock(self, name: str) -> None:
         """Let go of `try_lock`'s lock; quiet when the connection is gone (Postgres let go of it then)."""

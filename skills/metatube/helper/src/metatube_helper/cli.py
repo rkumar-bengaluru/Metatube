@@ -458,6 +458,8 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
                 back = load_sidecar(staged_yaml)
                 new_id = str(back["video_id"]) if back.get("video_id") else None
                 if new_id:
+                    if not ctx.store.holds_lock(lock):  # still written: set_row_video_id refuses another's id safely
+                        warnings.append("the upload lock was lost during the upload")
                     source.set_row_video_id(ctx, key, channel, new_id, file=mirror, sidecar=source.sidecar_json(back))
         except BaseException as exc:  # Ctrl-C included: a new id must never be lost
             kept = source.recover(staged_yaml, original)

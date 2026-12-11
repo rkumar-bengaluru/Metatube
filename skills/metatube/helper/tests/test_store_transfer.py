@@ -117,6 +117,7 @@ def test_import_lints_each_sidecar(env, capsys):
     code, out = run(capsys, "store", "import", str(env.src), "--execute")
     bad = [i for i in out["items"] if i["key"] == f"myrepo/cube-gs/ep2/en/{R1}"]
     assert bad[0]["action"] == "conflict" and "title" in bad[0]["detail"]
+    assert "fix the file, or replace it with metatube-helper write-sidecar" in bad[0]["detail"]
     assert (code, out["executed"], out["conflicts"]) == (1, False, 1) and "export" not in out
     assert videos(env.db_url) == {} and (env.src / "metatube.yaml").read_bytes() == before
 
@@ -313,6 +314,7 @@ def test_import_reads_videos_block(configured_store, tmp_path, capsys, yt):
     s = source(tmp_path)
     (s / "metatube.yaml").write_text(
         "repo: myrepo\nepisodes: {ep1: {run_id: '%s', video_id: A2xxxxxxxxx}}\n"
+        "shorts: {en: {ep1: {2: S2xxxxxxxxx}}}\n"
         "videos: {en: {ep1: [{run_id: '%s', short: null, video_id: A1xxxxxxxxx}, "
         "{run_id: '%s', short: null, video_id: A2xxxxxxxxx}, {run_id: '%s', short: 2, video_id: S2xxxxxxxxx}]}}\n"
         % (R2, R1, R2, R1), encoding="utf-8")

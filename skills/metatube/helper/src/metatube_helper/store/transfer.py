@@ -111,9 +111,11 @@ def import_channel(folder: Path, raw: dict, explicit: str | None, fallback: str)
 
 
 def _manifest_ids(src: WalkerSource, raw: dict, top: str) -> list[tuple[tuple, str, str]]:
-    """(place, video_id, where) of every video id the file records: `episodes`, `shorts` and `videos`, per channel."""
+    """(place, video_id, where) of every video id the file records: `videos` first, then the `episodes` and `shorts`
+    entries of ids `videos` does not list (`videos` names each id's run; `shorts` never does)."""
     subject, series = _owner(src)
     out: list[tuple[tuple, str, str]] = []
+    listed: list[tuple[tuple, str, str]] = []
     blocks = [(top, raw, "")] + [(str(c), b, f"channels.{c}.") for c, b in
                                  sorted((raw.get("channels") or {}).items()) if isinstance(b, dict)]
     for ch, block, prefix in blocks:
@@ -138,8 +140,9 @@ def _manifest_ids(src: WalkerSource, raw: dict, top: str) -> list[tuple[tuple, s
                         short = int(e["short"]) if e.get("short") is not None else None
                         place = (ch, subject, series, _episode(src, str(epkey)), str(lang), str(e.get("run_id") or ""),
                                  short)
-                        out.append((place, str(e["video_id"]), f"{MANIFEST_NAME}: {prefix}videos.{lang}.{epkey}"))
-    return out
+                        listed.append((place, str(e["video_id"]), f"{MANIFEST_NAME}: {prefix}videos.{lang}.{epkey}"))
+    in_videos = {vid for _, vid, _ in listed}
+    return listed + [x for x in out if x[1] not in in_videos]
 
 
 def plan_import(ctx, folder: Path, src: WalkerSource, channel: str) -> list[ImportItem]:
@@ -188,7 +191,9 @@ def plan_import(ctx, folder: Path, src: WalkerSource, channel: str) -> list[Impo
             continue
         body, result = sidecar_json(data), lint(data)
         if not result.ok:
-            items.append(ImportItem("yt_video", text, top, "conflict", f"{f}: {'; '.join(result.errors)}"))
+            items.append(ImportItem("yt_video", text, top, "conflict",
+                                    f"{f}: {'; '.join(result.errors)}; fix the file, or replace it with "
+                                    f"metatube-helper write-sidecar, then run store import again"))
             continue
         vid = body.get("video_id")
         existing = get_sidecar(ctx, key, top)

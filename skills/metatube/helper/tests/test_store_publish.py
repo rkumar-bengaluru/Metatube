@@ -299,3 +299,26 @@ def test_upload_unchanged_staged_sidecar_not_kept(env, capsys, monkeypatch, tmp_
     code, out = run(capsys, "upload", str(env.run_dir), "--execute")
     assert code == 1 and out["error"] == "ytstudio is not installed"
     assert not (tmp_path / "_cache" / "recovered").exists()
+
+
+def test_upload_lock_lost_still_records_with_warning(env, capsys, monkeypatch):
+    from metatube_helper.store.rows import PgStore
+
+    stored(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+    monkeypatch.setattr(PgStore, "holds_lock", lambda self, name: False)
+    code, out = run(capsys, "upload", str(env.run_dir), "--execute")
+    assert code == 0 and out["warnings"] == ["the upload lock was lost during the upload"]
+    assert row_of(env)[0] == "NEWIDxxxxxx"
+
+
+def test_holds_lock_follows_try_lock(env):
+    from metatube_helper.store.rows import PgStore
+
+    store = PgStore(env.db_url)
+    try:
+        assert store.holds_lock("zz") is False and store.try_lock("zz") is True and store.holds_lock("zz") is True
+        store.unlock("zz")
+        assert store.holds_lock("zz") is False
+    finally:
+        store.close()
