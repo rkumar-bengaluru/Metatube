@@ -317,7 +317,7 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
 - [x] Walker series: one playlist per series, episodes added in order
 - [x] Walker series: a Shorts playlist per series, its Shorts added in order (0.5.0)
 - [x] Walker languages: a video, sidecar and playlist per language (English and Hinglish) (0.6.0); Chinese, filed as `zh-Hans` (0.6.1)
-- [ ] Shared store for Walker sources: records in Walker's Postgres, several channels, pruned runs, pins, and
+- [x] Shared store for Walker sources: records in Walker's Postgres, several channels, pruned runs, pins, and
   analytics with the sentence at each retention drop (0.7.0)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
