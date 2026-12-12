@@ -10,6 +10,28 @@ not here is MetaTube's own and may change in any release. The source of truth is
 `skills/metatube/helper/src/metatube_helper/store/migrations/`; when it and this page disagree, the page is wrong
 and is fixed in the same change.
 
+## Reaching the container
+
+The helper opens the container named by `WALKER_BLOB_URL` (environment first, then Walker's `~/.walker/.env`), in
+one of three ways:
+
+- A SAS in the URL (a `sig=` in its query): the token signs every request and expires on its own date; the
+  `AZURE_*` values are ignored.
+- No SAS: service-principal mode. `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` must all be set,
+  and the principal needs Storage Blob Data Contributor on the container. There is no SAS token to renew, but the
+  client secret has its own expiry. A missing value is an error that names the variable, never a value.
+- `WALKER_BLOB_CONNECTION` (Azurite, local): unchanged.
+
+```
+WALKER_BLOB_URL=https://<account>.blob.core.windows.net/<container>
+AZURE_TENANT_ID=...
+AZURE_CLIENT_ID=...
+AZURE_CLIENT_SECRET=...
+```
+
+`store status` shows `auth: "service principal (client id ending xxxx)"` in place of `sas_days_left`. The client
+secret is replaced by `<hidden>` in any message; a failed sign-in says the service principal could not sign in.
+
 ## Who writes what
 
 - Only `metatube-helper` writes the `metatube` schema (`store migrate` creates it).

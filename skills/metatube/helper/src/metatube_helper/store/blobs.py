@@ -28,6 +28,15 @@ def open_container(s: StoreSettings, retries: int = 3):
     options = {"retry_total": retries, "connection_timeout": 10}
     try:
         if s.blob_url:
+            if s.service_principal:
+                from azure.identity import ClientSecretCredential  # only here: SAS and Azurite never need it
+
+                _quiet_identity_log()
+                try:
+                    credential = ClientSecretCredential(s.tenant_id or "", s.client_id or "", s.client_secret or "")
+                except ValueError:
+                    raise StoreError("AZURE_TENANT_ID is not a valid tenant id; fix it in Walker's .env") from None
+                return ContainerClient.from_container_url(s.blob_url, credential=credential, **options)
             return ContainerClient.from_container_url(s.blob_url, **options)
         return ContainerClient.from_connection_string(s.blob_connection or "", s.container, **options)
     except ValueError:
@@ -35,9 +44,37 @@ def open_container(s: StoreSettings, retries: int = 3):
         raise StoreError(f"{var} is not valid; fix it in Walker's .env") from None
 
 
+def _quiet_identity_log() -> None:
+    """azure-identity logs the Entra error (the full client id, sometimes the tenant) at WARNING on a failed token
+    request; that line would reach stderr unredacted. MetaTube gives its own message, so the logger says nothing:
+    its level is above every record's, which silences the child loggers too, whatever handlers are attached."""
+    import logging
+
+    logging.getLogger("azure.identity").setLevel(logging.CRITICAL + 1)
+
+
+SIGN_IN_STEP = ("check AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, and the role on the container "
+                "(Storage Blob Data Contributor)")
+
+
+EXPIRED_SECRET = ("the client secret has expired: make a new one in the Azure portal "
+                  "(App registrations > Certificates & secrets) and update AZURE_CLIENT_SECRET")
+
+
+def _sign_in_failed(e: Exception | None = None) -> str:
+    """The sign-in message; Entra's AADSTS7000222 (read from the error, its text dropped) says the secret expired."""
+    if e is not None and "AADSTS7000222" in str(e):
+        return EXPIRED_SECRET
+    return f"the service principal could not sign in; {SIGN_IN_STEP}"
+
+
+def _azure_reason(e: Exception, s: StoreSettings) -> str:
+    return f"{type(e).__name__}: {redact(str(e), s.client_secret)[:300]}; check {_variable(s)} and the network"
+
+
 def reachable(s: StoreSettings) -> tuple[bool, str | None]:
     """(True, None) when the container answers a HEAD on a key that does not exist; else (False, a redacted reason)."""
-    from azure.core.exceptions import AzureError, ResourceNotFoundError
+    from azure.core.exceptions import AzureError, ClientAuthenticationError, ResourceNotFoundError
 
     try:
         container = open_container(s, retries=0)
@@ -50,10 +87,14 @@ def reachable(s: StoreSettings) -> tuple[bool, str | None]:
         if getattr(e, "error_code", None) == "ContainerNotFound":
             return False, f"the container {s.container} does not exist"
         return True, None
+    except ClientAuthenticationError as e:
+        if s.service_principal:
+            return False, _sign_in_failed(e)
+        return False, _azure_reason(e, s)
     except AzureError as e:
-        return False, f"{type(e).__name__}: {redact(str(e))[:300]}; check {_variable(s)} and the network"
+        return False, _azure_reason(e, s)
     except Exception as e:  # anything else the SDK raises: still one redacted line, never a traceback
-        return False, f"{type(e).__name__}: {redact(str(e))[:300]}"
+        return False, f"{type(e).__name__}: {redact(str(e), s.client_secret)[:300]}"
 
 
 class Blobs(Protocol):
@@ -70,7 +111,12 @@ class AzureBlobs:
         self._container = open_container(s)
 
     def _fail(self, doing: str, e: Exception) -> StoreError:
-        return StoreError(f"{doing} failed ({type(e).__name__}: {redact(str(e))[:300]}); "
+        from azure.core.exceptions import ClientAuthenticationError
+
+        if isinstance(e, ClientAuthenticationError) and self._s.service_principal:
+            return StoreError(f"{doing} failed: {_sign_in_failed(e)}")
+        secret = self._s.client_secret
+        return StoreError(f"{doing} failed ({type(e).__name__}: {redact(str(e), secret)[:300]}); "
                           f"check {_variable(self._s)} and the network")
 
     def head(self, key: str) -> int | None:

@@ -29,7 +29,7 @@ from metatube_helper.playlists import (
     shorts_text,
 )
 from metatube_helper.schema import lint
-from metatube_helper.store.settings import StoreError, load_settings, sas_days_left, server_label, walker_dir
+from metatube_helper.store.settings import StoreError, auth_label, load_settings, sas_days_left, server_label, walker_dir
 from metatube_helper.sidecars import (
     LiveSidecarError,
     load_sidecar,
@@ -1226,7 +1226,7 @@ def _schema_status(found: tuple[int, int] | None, problem) -> dict:
 
 
 def cmd_store_status(a: argparse.Namespace) -> int:
-    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry, channels."""
+    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry (or the service principal), channels."""
     from metatube_helper.store.blobs import reachable
     from metatube_helper.store.rows import PgStore, metatube_problem, walker_problem
 
@@ -1249,7 +1249,9 @@ def cmd_store_status(a: argparse.Namespace) -> int:
         store.close()
     ok, reason = reachable(s)
     payload["container"] = {"name": s.container, "reachable": ok, **({"reason": reason} if reason else {})}
-    payload["sas_days_left"] = sas_days_left(s.blob_url, datetime.now(UTC)) if s.blob_url else None
+    payload["auth"] = auth_label(s)
+    payload["sas_days_left"] = (None if s.service_principal
+                                else sas_days_left(s.blob_url, datetime.now(UTC)) if s.blob_url else None)
     usable = payload["metatube"]["usable"] and payload["walker"]["usable"] and ok
     return _emit(payload, 0 if usable else 1)
 

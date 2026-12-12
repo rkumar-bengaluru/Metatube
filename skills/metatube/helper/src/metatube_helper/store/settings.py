@@ -9,15 +9,19 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from ruamel.yaml import YAML, YAMLError
 
-KEYS = ["WALKER_STORE_URL", "WALKER_BLOB_URL", "WALKER_BLOB_CONNECTION", "WALKER_BLOB_CONTAINER"]
+SP_KEYS = ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"]
+KEYS = ["WALKER_STORE_URL", "WALKER_BLOB_URL", "WALKER_BLOB_CONNECTION", "WALKER_BLOB_CONTAINER", *SP_KEYS]
 DEFAULT_CONTAINER = "walker"
+
+
+_SECRETS: set[str] = set()  # client secrets seen by load_settings: redact hides them whoever calls it
 
 
 class StoreError(Exception):
@@ -30,6 +34,18 @@ class StoreSettings:
     blob_url: str | None
     blob_connection: str | None
     container: str
+    tenant_id: str | None = field(default=None, repr=False)
+    client_id: str | None = field(default=None, repr=False)
+    client_secret: str | None = field(default=None, repr=False)
+
+    def __repr__(self) -> str:
+        """The server and container only: neither the database URL's password nor the service principal's values."""
+        return f"StoreSettings(server={server_label(self.db_url)!r}, container={self.container!r})"
+
+    @property
+    def service_principal(self) -> bool:
+        """True when the blob URL has no SAS: the container is reached by a service principal."""
+        return bool(self.blob_url) and not has_sas(self.blob_url)
 
 
 def walker_dir() -> Path:
@@ -93,8 +109,21 @@ def load_settings() -> StoreSettings | None:
     if not blob_url and not connection:
         raise StoreError(f"WALKER_BLOB_URL or WALKER_BLOB_CONNECTION is not set (in the environment or in {env_file})")
     container = container_of(blob_url) if blob_url else value["WALKER_BLOB_CONTAINER"] or DEFAULT_CONTAINER
-    return StoreSettings(db_url=value["WALKER_STORE_URL"], blob_url=blob_url, blob_connection=connection,
-                         container=container)
+    s = StoreSettings(db_url=value["WALKER_STORE_URL"], blob_url=blob_url, blob_connection=connection,
+                      container=container)
+    if s.service_principal:
+        missing = [k for k in SP_KEYS if not value[k]]
+        if missing:
+            raise StoreError(f"WALKER_BLOB_URL has no SAS, so the service principal signs in, but {', '.join(missing)} "
+                             f"{'is' if len(missing) == 1 else 'are'} not set (in the environment or in {env_file})")
+        s.tenant_id, s.client_id, s.client_secret = (value[k] for k in SP_KEYS)
+        _SECRETS.add(s.client_secret)
+    return s
+
+
+def has_sas(blob_url: str) -> bool:
+    """True when the blob URL's query carries a SAS signature (`sig=`)."""
+    return "sig" in parse_qs(urlparse(blob_url).query, keep_blank_values=True)
 
 
 def container_of(blob_url: str) -> str:
@@ -109,12 +138,22 @@ def container_of(blob_url: str) -> str:
     return parts[i]
 
 
-def redact(message: str) -> str:
-    """A message with any SAS signature or account key removed."""
+def redact(message: str, secret: str | None = None) -> str:
+    """A message with any SAS signature or account key removed, and the client secret when it is known."""
+    for known in {*_SECRETS, secret} - {None, ""}:
+        message = message.replace(known, "<hidden>")
     message = re.sub(r"sig=[^&\s]*", "sig=<hidden>", message)
     message = re.sub(r"<AuthenticationErrorDetail>.*?</AuthenticationErrorDetail>",
                      "<AuthenticationErrorDetail><hidden></AuthenticationErrorDetail>", message, flags=re.DOTALL)
     return re.sub(r"AccountKey=[^;]*", "AccountKey=<hidden>", message)
+
+
+def auth_label(s: StoreSettings) -> str | None:
+    """"service principal" (with the client id's last 4 characters) in service-principal mode, else None."""
+    if not s.service_principal:
+        return None
+    tail = (s.client_id or "")[-4:]
+    return f"service principal (client id ending {tail})" if tail else "service principal"
 
 
 def sas_days_left(blob_url: str, now: datetime) -> int | None:

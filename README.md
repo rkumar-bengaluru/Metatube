@@ -237,8 +237,24 @@ and id per channel (`yt_video`), pins, playlists, and analytics. It also reads t
 that never rendered a run, or pruned its folder, can still draft, update and upload it. The details, and what
 Walker may rely on, are in [`docs/reference/store-schema.md`](docs/reference/store-schema.md).
 
-- `metatube-helper store status` shows the store, its schemas and the known channels; `store migrate` sets up
+- `metatube-helper store status` shows the store, its schemas and the known channels, and how the container is reached (the SAS days left, or
+  "service principal"); `store migrate` sets up
   MetaTube's tables.
+- The container is reached in one of two ways, both from the same places Walker reads its other store keys (the
+  environment, then Walker's `~/.walker/.env`). With a SAS, `WALKER_BLOB_URL` carries the token
+  (`https://<account>.blob.core.windows.net/<container>?<sas>`) and expires with it. With a service principal,
+  `WALKER_BLOB_URL` has no SAS and three more values sign in:
+
+  ```
+  WALKER_BLOB_URL=https://<account>.blob.core.windows.net/<container>
+  AZURE_TENANT_ID=...
+  AZURE_CLIENT_ID=...
+  AZURE_CLIENT_SECRET=...
+  ```
+
+  The service principal needs the Storage Blob Data Contributor role on the container. There is no SAS token to
+  renew, but the client secret has its own expiry. When the URL has a SAS the `AZURE_*` values are ignored, and the
+  secret never appears in any output.
 - `store import SOURCE` brings an existing `metatube.yaml` and the sidecar files into the store: a dry run first,
   then `--execute`. It is all or nothing: a conflict, or a sidecar that fails lint, imports nothing until it is
   fixed. Until a source is imported, no store-mode command rewrites its `metatube.yaml`.
@@ -319,6 +335,7 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
 - [x] Walker languages: a video, sidecar and playlist per language (English and Hinglish) (0.6.0); Chinese, filed as `zh-Hans` (0.6.1)
 - [x] Shared store for Walker sources: records in Walker's Postgres, several channels, pruned runs, pins, and
   analytics with the sentence at each retention drop (0.7.0)
+- [x] Blob access by service principal, no SAS token to renew (0.7.1)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
 - [ ] Chrome-driven Cloud Console setup

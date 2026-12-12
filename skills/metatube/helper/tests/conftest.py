@@ -22,7 +22,8 @@ AZURITE = ("DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;"
            "AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;"
            f"BlobEndpoint=http://127.0.0.1:{AZURITE_PORT}/devstoreaccount1;")
 WALKER_0001 = Path(__file__).parent / "fixtures" / "walker_0001.sql"
-SECRET_VARS = ("WALKER_STORE_URL", "WALKER_BLOB_URL", "WALKER_BLOB_CONNECTION", "WALKER_BLOB_CONTAINER")
+SECRET_VARS = ("WALKER_STORE_URL", "WALKER_BLOB_URL", "WALKER_BLOB_CONNECTION", "WALKER_BLOB_CONTAINER",
+               "AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET")
 FAKE_YTSTUDIO_PYTHON = Path("/nonexistent/ytstudio-cli/python")
 _YT_SCRIPT = re.compile(r"yt_.*\.py", re.IGNORECASE)
 
