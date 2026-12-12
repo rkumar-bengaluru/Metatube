@@ -81,17 +81,26 @@ def ytstudio_python() -> Path | None:
     return py if py.exists() else None
 
 
-def run_captions(args: list[str], profile: str | None = None) -> RunResult:
-    """Run yt_captions.py under ytstudio's Python (it needs googleapiclient and ytstudio.services)."""
+def run_ytstudio_python(script: str, args: list[str], profile: str | None = None) -> RunResult:
+    """Run one of the helper's scripts (`yt_captions.py`, `yt_channel.py`) under ytstudio's Python: they need
+    googleapiclient and ytstudio.services, and go through ytstudio's own auth."""
     py = ytstudio_python()
     if py is None:
-        return RunResult(["yt_captions.py", *args], 127, "", "ytstudio's Python not found (uv tool dir)")
-    argv = [str(py), str(Path(__file__).parent / "yt_captions.py"), *args]
+        return RunResult([script, *args], 127, "", "ytstudio's Python not found (uv tool dir)")
+    argv = [str(py), str(Path(__file__).parent / script), *args]
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     if profile:
         env["YTSTUDIO_PROFILE"] = profile
-    proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    except FileNotFoundError:
+        return RunResult(argv, 127, "", "ytstudio's Python not found")
     return RunResult(argv, proc.returncode, proc.stdout or "", proc.stderr or "")
+
+
+def run_captions(args: list[str], profile: str | None = None) -> RunResult:
+    """Run yt_captions.py under ytstudio's Python."""
+    return run_ytstudio_python("yt_captions.py", args, profile)
 
 
 def installed_version() -> str | None:

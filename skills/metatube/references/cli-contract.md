@@ -148,3 +148,32 @@ two-letter folder holding run folders is a language, never a run. The languages 
 - Notes: an English episode's screenplay is `en/<episode>/screenplay.md` when Walker moved it there, else
   `<episode>/screenplay.md`; another language's are `<lang>/<episode>/screenplay.md` and `<lang>/titles.yaml`.
 - `series.yaml` episodes may be `{folder, title}` mappings (as Walker allows): the key is `folder`.
+
+## The shared store (0.7.0)
+
+In store mode (Walker's `config.yaml` has `store:`; see `docs/reference/store-schema.md`) MetaTube calls ytstudio as
+above for every write to YouTube, plus three reads:
+
+- **The channel id.** `ytstudio status` prints only the channel's title (and exits 0 when logged out), so it cannot
+  say which channel a profile is logged in to. The helper runs `yt_channel.py` under ytstudio's own Python (found
+  through `uv tool dir`), with `YTSTUDIO_PROFILE` set: it calls `channels().list(part="id,snippet", mine=True)`
+  through `ytstudio.services` and prints `{"channel_id", "title"}`. MetaTube never opens ytstudio's token or
+  client-secret files. `auth-check` adds `channel_id` and `channel_title` (or `channel_error`).
+- **Daily numbers and traffic sources.** `ytstudio analytics query -m <metrics> -d day|insightTrafficSourceType
+  -f video==<id> -s YYYY-MM-DD -e YYYY-MM-DD -o json --raw`, with the metrics
+  `views,engagedViews,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,likes,shares,comments,
+  subscribersGained` for days and `views` for traffic. `-o json` prints a list of records keyed by column name
+  (`day`, `insightTrafficSourceType`, then the metrics); `--raw` keeps numbers unformatted. An id starting with `-`
+  is safe inside `video==<id>`. Any text after the JSON (an "Update available" notice) is ignored.
+- **The retention curve.** `ytstudio analytics query` has no `elapsedVideoTimeRatio` dimension, so the helper runs
+  `yt_analytics.py retention --start D --end D -- <id>` under ytstudio's Python: `get_analytics_service().reports()
+  .query(ids="channel==MINE", metrics="audienceWatchRatio,relativeRetentionPerformance",
+  dimensions="elapsedVideoTimeRatio", filters="video==<id>", ...)`. It prints `{"points": [[ratio, audience_watch_ratio,
+  relative_retention], ...]}` (100 points; `[]` when YouTube has no curve yet), or `{"error", "scope": true}` when
+  the login lacks the YouTube Analytics scope (the user runs `ytstudio login` again).
+- `ytstudio videos show -o json -- <id>`'s `published_at` fills a row's publish time when its sidecar has no
+  `uploaded_at`.
+- **Cost of `analytics fetch`.** Per video: two `analytics query` calls and one retention call (YouTube Analytics
+  API, not counted in the Data API's 10,000 units), but each `analytics query` also makes ytstudio call
+  `channels.list` on the Data API (1 unit each), and a row with no publish time costs one `videos show` (1 unit),
+  once. So about 2-3 Data API units per video, plus 1 unit per command for the profile's channel (`yt_channel.py`).

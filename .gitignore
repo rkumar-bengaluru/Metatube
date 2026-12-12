@@ -222,3 +222,6 @@ __marimo__/
 # OAuth client secrets (never commit)
 client_secret*.json
 client_secrets.json
+
+# Agent working notes and reports
+.superpowers/

@@ -3,6 +3,7 @@
 import dataclasses
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -123,13 +124,18 @@ def discover(folder: Path) -> Discovery:
 def to_jsonable(obj: Any) -> Any:
     """Convert dataclasses (including properties of ours), Paths and containers to JSON-safe data."""
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        out = {f.name: to_jsonable(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
+        # a field named `store` that is None is left out, so file mode's payloads stay as they were
+        out = {f.name: to_jsonable(getattr(obj, f.name)) for f in dataclasses.fields(obj)
+               if not (f.name == "store" and getattr(obj, f.name) is None)}
+        skip = getattr(type(obj), "__json_skip__", ())
         for name, attr in vars(type(obj)).items():
-            if isinstance(attr, property):
+            if isinstance(attr, property) and name not in skip:
                 out[name] = to_jsonable(getattr(obj, name))
         return out
     if isinstance(obj, Path):
         return str(obj)
+    if isinstance(obj, datetime):
+        return obj.isoformat()
     if isinstance(obj, dict):
         return {str(k): to_jsonable(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):

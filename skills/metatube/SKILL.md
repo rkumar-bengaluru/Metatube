@@ -10,6 +10,9 @@ allowed-tools:
   - Bash(uv run --project * metatube-helper config show)
   - Bash(uv run --project * metatube-helper secrets-present)
   - Bash(uv run --project * metatube-helper walker-status *)
+  - Bash(uv run --project * metatube-helper store status*)
+  - Bash(uv run --project * metatube-helper analytics report *)
+  - Bash(uv run --project * metatube-helper channel list*)
   - Bash(ytstudio status*)
   - Bash(ytstudio --version)
   - Bash(ytstudio videos categories*)
@@ -40,6 +43,11 @@ Subcommands: `discover FOLDER`, `lint PATH`, `write-sidecar SIDECAR --from DRAFT
 `match FOLDER [--limit N]`, `set-video-id SIDECAR REF [--replace-deleted] [--source SOURCE]`,
 `update SIDECAR [--execute]`, `upload FOLDER [--execute] [--max N]`,
 `quota FOLDER --mode update|upload`, `config show`, `config set KEY VALUE`, `secrets-present`.
+Every subcommand takes `--profile PROFILE` (a ytstudio profile; default: `config show`'s `ytstudio_profile`).
+Shared store (see **Shared store**): `store status`, `store migrate`, `store import SOURCE [--channel C] [--execute]`,
+`store export SOURCE`, `pin SOURCE EPISODE RUN_ID [--lang L]`, `channel list`, `channel register` (the profile's channel),
+`analytics fetch SOURCE [--days N] [--lang L]` (also `analytics SOURCE`), `analytics report SOURCE [--channel C]
+[--lang L]`; `write-sidecar`, `set-video-id`, `update` and `upload` take `--source SOURCE` there.
 For Walker sources: `walker-status SOURCE [--repo NAME]`, `walker-sync SOURCE`,
 `playlist-draft SOURCE [--shorts] [--from DRAFT]`, `playlist SOURCE [--shorts] [--execute] [--create-new]`,
 `playlist-adopt SOURCE PLAYLIST_ID [--shorts] [--confirm]` (`--shorts`: the series' Shorts playlist). `match` and `quota` also accept a Walker source.
@@ -81,6 +89,44 @@ plain folder. Pointed at one episode of a series, it names the series folder to 
 points at Walker's home (`~/.walker/...`) rather than the source, it's a plain folder with no videos at
 its top: ask for the source folder (the one with `series.yaml`).
 
+## Shared store
+
+When Walker's `config.yaml` (in Walker's home) has a `store:` block, a Walker source is in **store mode**: MetaTube
+keeps its records (sidecars, video ids, pins, playlists, analytics) in the shared store (Walker's Postgres) and also
+sees runs Walker synced there whose folder this machine no longer has. Plain folders, and Walker sources without
+`store:`, work as before.
+
+- `store status` (read-only) shows the schemas, the container and the channels; run it whenever a command refuses
+  with "the shared store cannot be used". `store migrate` sets up MetaTube's tables (once per store).
+- **Import first.** A source whose `metatube.yaml` was written by hand or by MetaTube 0.6 must be imported before any
+  store-mode command will export it: `store import SOURCE` (dry run: each item `insert`, `unchanged` or
+  `conflict`), then, on the user's yes, `store import SOURCE --execute`. Import is all or nothing: any conflict
+  (exit 1) imports nothing; show each `detail`. A sidecar that fails lint blocks the import until it is fixed (fix
+  the file, or replace it with `write-sidecar`), then import again. Until then, other commands work but report
+  `export_error` ("run store import first") and leave the file as it is.
+- **`metatube.yaml` is generated** from then on (its first line says so; never edit it). Its top `channel:` comes
+  from the first import's channel (the file's `channel:`, else `--channel`, else the configured `channel_id`),
+  other channels' records sit under `channels.<id>`, and `videos:` lists every id. Pass `--source SOURCE` to
+  `write-sidecar`, `set-video-id`, `update` and `upload` so the helper exports it after each change; without it
+  the payload says `"export": "skipped: pass --source"`, and `store export SOURCE` catches up.
+- **The store row is the truth**; the sidecar file next to a video mirrors the row of the top `channel:`.
+  `walker-sync SOURCE` only checks, for one `--lang` (default `en`; run it per language): `consistent: false` lists
+  `differences`: `manifest_stale` → `store export SOURCE`; `file_not_in_store` → `store import`; `file_differs` or
+  `file_id_differs` → show both, the user decides (`write-sidecar` or `set-video-id` change the row).
+- **Channels.** A write to YouTube for a video goes only through a profile logged in to that video's channel; else
+  the helper refuses ("this is channel X; profile P is logged in to Y"): ask the user which profile to use and pass
+  `--profile`. `channel list` shows the known channels.
+- **Pruned runs.** `walker-status` shows `store: {channel, server}` and, per run, `run.store`. For a run whose folder
+  is gone, `run.store.sidecar_path` is the sidecar path to give `write-sidecar`, `set-video-id` and `update`, and
+  its folder the one to give `upload`, which takes the video from the store.
+- **Pin.** `pin SOURCE EPISODE RUN_ID [--lang L]` publishes that run rather than the latest; in store mode it
+  replaces editing `pin_run`.
+- **Analytics.** `analytics fetch SOURCE` (it calls YouTube, so it asks) stores daily numbers, traffic sources and
+  the retention curve of each video on the profile's channel. `analytics report SOURCE` (read-only; it never calls
+  YouTube) gives Markdown with the three largest retention drops and the sentence on screen at each; it needs
+  `--channel UC...` or `channel_id` in `config show`, and refuses otherwise. `scope_error` → the user runs
+  `! ytstudio login` again.
+
 ## Guardrails (always)
 
 - Never `--execute` (update or upload) without the user's explicit yes **in this session**, given
@@ -88,6 +134,9 @@ its top: ask for the source folder (the one with `series.yaml`).
 - Never change or remove an existing `video_id`; never upload a sidecar that has one.
 - `metatube.yaml` never overwrites a sidecar's `video_id`: the sidecar is the source of truth and
   `walker-sync` only copies ids from sidecars into the manifest. If they disagree, stop and show both.
+- In store mode the store row wins over a sidecar file; MetaTube refuses to write when the store cannot be
+  reached and never writes the files instead.
+- A write to YouTube goes only through a profile logged in to that video's channel.
 - One playlist per series, and one Shorts playlist. The ids in `metatube.yaml` are the only playlists
   MetaTube adds to; a playlist on the channel with the same title goes through `playlist-adopt` or
   `--create-new`, never a silent second one. Episodes never go in the Shorts playlist, Shorts never in the
@@ -122,9 +171,10 @@ Every step checks first and skips if already done. Tell the user which steps wer
 5. **Login.** `auth-check`. If not `ok`, ask the user to run `! ytstudio login` and approve in the
    browser; the "Google hasn't verified this app" screen is expected for a Testing app (Advanced →
    continue). Re-run `auth-check` until `ok`.
-6. **Channel.** `ytstudio status` → show the channel name and ask the user to confirm it's the right
-   one. No channel → stop: they must create one in YouTube first. Save it:
-   `config set channel_title "<name>"` (and `channel_id` if shown), `config set gcp_project <id>`.
+6. **Channel.** `auth-check` → show `channel_title` and `channel_id` and ask the user to confirm it's the
+   right channel (`channel_error` or no channel → stop: they must create one in YouTube first). Save it:
+   `config set channel_title "<name>"`, `config set channel_id <auth-check's channel_id>`,
+   `config set gcp_project <id>`.
 7. **Defaults + brand voice.** Show the defaults (`config show`): public, category 28 (Science &
    Technology), English, made_for_kids false. Offer category 27 (Education) as the alternative and
    apply changes with `config set defaults.<key> <value>`. Brand voice is optional: `config show`
@@ -188,7 +238,8 @@ First `walker-status FOLDER`. Not a Walker source → **Plain folder**; otherwis
    - `not_rendered`: no video yet → skip it and say so.
    - `explainer_only`: only an old `explainer.mp4` render, which Studio can't tell apart from other
      episodes → hard stop for that episode until the user either re-renders it, or (if it's already on
-     YouTube) pins that run in `metatube.yaml` (`episodes.<key>.pin_run: <run id>`) and gives its video
+     YouTube) pins that run (`pin SOURCE <episode> <run id>` in store mode, else `episodes.<key>.pin_run: <run id>`
+     in `metatube.yaml`) and gives its video
      id or URL. Then, in this order: re-run `walker-status`, draft, write the sidecar to
      `<run folder>/explainer.yaml`, and **straight away** `set-video-id <that sidecar> <id> --source SOURCE`,
      so the episode is `live` before publish. Never leave a pinned explainer episode `ready`: `match`
@@ -340,6 +391,11 @@ folder follows the two modes below.
 
 Every write below shows a dry run first and runs with `--execute` only after the user's yes. The user may
 say yes to the metadata updates and the playlist together, once they've seen both dry runs.
+
+In store mode (see **Shared store**): `walker-status` shows `store.channel`; confirm with the user that the
+profile's channel is the one to publish to (`--profile` picks another). Pass `--source SOURCE` to `write-sidecar`,
+`set-video-id`, `update` and `upload`. For a pruned run, use `run.store.sidecar_path` and its folder. `walker-sync`
+there only checks (no ids to copy); act on its `differences`.
 
 1. **Episodes.** Show the `walker-status` episode table (as in generate). Episodes that aren't `ready` or
    `live` are skipped, with the reason.
