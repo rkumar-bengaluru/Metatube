@@ -123,7 +123,7 @@ def load_settings() -> StoreSettings | None:
 
 def has_sas(blob_url: str) -> bool:
     """True when the blob URL's query carries a SAS signature (`sig=`)."""
-    return "sig" in parse_qs(urlparse(blob_url).query)
+    return "sig" in parse_qs(urlparse(blob_url).query, keep_blank_values=True)
 
 
 def container_of(blob_url: str) -> str:

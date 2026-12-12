@@ -207,8 +207,17 @@ def test_sas_url_builds_no_credential(monkeypatch):
     assert "credential" not in seen
 
 
+@pytest.mark.parametrize("query, sas", [("sv=1&sig=abc", True), ("sv=1&sig=", True), ("SIG=x", False), ("", False)])
+def test_has_sas_rule(query, sas):
+    from metatube_helper.store.settings import has_sas
+    assert has_sas(f"{URL}?{query}") is sas
+
+
 def test_identity_warning_never_reaches_a_handler(monkeypatch, caplog):
     import logging
+
+    identity_log = logging.getLogger("azure.identity")
+    monkeypatch.setattr(identity_log, "level", identity_log.level)  # restored when the test ends
 
     import azure.identity
 
