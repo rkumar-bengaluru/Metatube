@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -19,6 +19,9 @@ from ruamel.yaml import YAML, YAMLError
 SP_KEYS = ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"]
 KEYS = ["WALKER_STORE_URL", "WALKER_BLOB_URL", "WALKER_BLOB_CONNECTION", "WALKER_BLOB_CONTAINER", *SP_KEYS]
 DEFAULT_CONTAINER = "walker"
+
+
+_SECRETS: set[str] = set()  # client secrets seen by load_settings: redact hides them whoever calls it
 
 
 class StoreError(Exception):
@@ -31,9 +34,13 @@ class StoreSettings:
     blob_url: str | None
     blob_connection: str | None
     container: str
-    tenant_id: str | None = None
-    client_id: str | None = None
-    client_secret: str | None = None
+    tenant_id: str | None = field(default=None, repr=False)
+    client_id: str | None = field(default=None, repr=False)
+    client_secret: str | None = field(default=None, repr=False)
+
+    def __repr__(self) -> str:
+        """The server and container only: neither the database URL's password nor the service principal's values."""
+        return f"StoreSettings(server={server_label(self.db_url)!r}, container={self.container!r})"
 
     @property
     def service_principal(self) -> bool:
@@ -110,6 +117,7 @@ def load_settings() -> StoreSettings | None:
             raise StoreError(f"WALKER_BLOB_URL has no SAS, so the service principal signs in, but {', '.join(missing)} "
                              f"{'is' if len(missing) == 1 else 'are'} not set (in the environment or in {env_file})")
         s.tenant_id, s.client_id, s.client_secret = (value[k] for k in SP_KEYS)
+        _SECRETS.add(s.client_secret)
     return s
 
 
@@ -132,8 +140,8 @@ def container_of(blob_url: str) -> str:
 
 def redact(message: str, secret: str | None = None) -> str:
     """A message with any SAS signature or account key removed, and the client secret when it is known."""
-    if secret:
-        message = message.replace(secret, "<hidden>")
+    for known in {*_SECRETS, secret} - {None, ""}:
+        message = message.replace(known, "<hidden>")
     message = re.sub(r"sig=[^&\s]*", "sig=<hidden>", message)
     message = re.sub(r"<AuthenticationErrorDetail>.*?</AuthenticationErrorDetail>",
                      "<AuthenticationErrorDetail><hidden></AuthenticationErrorDetail>", message, flags=re.DOTALL)

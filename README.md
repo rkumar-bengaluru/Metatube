@@ -335,6 +335,7 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
 - [x] Walker languages: a video, sidecar and playlist per language (English and Hinglish) (0.6.0); Chinese, filed as `zh-Hans` (0.6.1)
 - [x] Shared store for Walker sources: records in Walker's Postgres, several channels, pruned runs, pins, and
   analytics with the sentence at each retention drop (0.7.0)
+- [x] Blob access by service principal, no SAS token to renew (0.7.1)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
 - [ ] Chrome-driven Cloud Console setup
