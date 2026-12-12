@@ -28,6 +28,11 @@ def open_container(s: StoreSettings, retries: int = 3):
     options = {"retry_total": retries, "connection_timeout": 10}
     try:
         if s.blob_url:
+            if s.service_principal:
+                from azure.identity import ClientSecretCredential  # only here: SAS and Azurite never need it
+
+                credential = ClientSecretCredential(s.tenant_id or "", s.client_id or "", s.client_secret or "")
+                return ContainerClient.from_container_url(s.blob_url, credential=credential, **options)
             return ContainerClient.from_container_url(s.blob_url, **options)
         return ContainerClient.from_connection_string(s.blob_connection or "", s.container, **options)
     except ValueError:
@@ -35,9 +40,17 @@ def open_container(s: StoreSettings, retries: int = 3):
         raise StoreError(f"{var} is not valid; fix it in Walker's .env") from None
 
 
+SIGN_IN_STEP = ("check AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, and the role on the container "
+                "(Storage Blob Data Contributor)")
+
+
+def _sign_in_failed() -> str:
+    return f"the service principal could not sign in; {SIGN_IN_STEP}"
+
+
 def reachable(s: StoreSettings) -> tuple[bool, str | None]:
     """(True, None) when the container answers a HEAD on a key that does not exist; else (False, a redacted reason)."""
-    from azure.core.exceptions import AzureError, ResourceNotFoundError
+    from azure.core.exceptions import AzureError, ClientAuthenticationError, ResourceNotFoundError
 
     try:
         container = open_container(s, retries=0)
@@ -50,10 +63,12 @@ def reachable(s: StoreSettings) -> tuple[bool, str | None]:
         if getattr(e, "error_code", None) == "ContainerNotFound":
             return False, f"the container {s.container} does not exist"
         return True, None
+    except ClientAuthenticationError:
+        return False, _sign_in_failed()
     except AzureError as e:
-        return False, f"{type(e).__name__}: {redact(str(e))[:300]}; check {_variable(s)} and the network"
+        return False, f"{type(e).__name__}: {redact(str(e), s.client_secret)[:300]}; check {_variable(s)} and the network"
     except Exception as e:  # anything else the SDK raises: still one redacted line, never a traceback
-        return False, f"{type(e).__name__}: {redact(str(e))[:300]}"
+        return False, f"{type(e).__name__}: {redact(str(e), s.client_secret)[:300]}"
 
 
 class Blobs(Protocol):
@@ -70,7 +85,12 @@ class AzureBlobs:
         self._container = open_container(s)
 
     def _fail(self, doing: str, e: Exception) -> StoreError:
-        return StoreError(f"{doing} failed ({type(e).__name__}: {redact(str(e))[:300]}); "
+        from azure.core.exceptions import ClientAuthenticationError
+
+        if isinstance(e, ClientAuthenticationError):
+            return StoreError(f"{doing} failed: {_sign_in_failed()}")
+        secret = self._s.client_secret
+        return StoreError(f"{doing} failed ({type(e).__name__}: {redact(str(e), secret)[:300]}); "
                           f"check {_variable(self._s)} and the network")
 
     def head(self, key: str) -> int | None:
