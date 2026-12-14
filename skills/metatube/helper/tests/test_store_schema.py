@@ -3,13 +3,19 @@ import threading
 
 import psycopg
 import pytest
-
 from conftest import migrate_walker
-from store_seed import apply_files
+from store_seed import apply_files, seed_publication
 
 from metatube_helper import cli
 from metatube_helper.platforms import youtube
-from metatube_helper.store.rows import BY, NEEDS, PgStore, plain_error
+from metatube_helper.store.rows import (
+    BY,
+    MIGRATE,
+    NEEDS,
+    PgStore,
+    metatube_problem,
+    plain_error,
+)
 from metatube_helper.store.settings import StoreError
 
 ROW = ("INSERT INTO metatube.yt_video (channel_id, video_id, subject, series, episode, lang, run_id, sidecar) "
@@ -29,27 +35,21 @@ def store(pg_url):
     s.close()
 
 
-def _row(store, video_id="abc", run_id="20261201-090000", channel="UCa"):
-    store.register_channel(channel, "Alpha")
-    with store.transaction() as cur:
-        cur.execute(ROW, (channel, video_id, run_id))
-
-
 def _update(store, sql, params=()):
     with store.transaction() as cur:
         cur.execute(sql, params)
 
 
 def test_needs_counts_the_migration_files():
-    assert NEEDS == 2  # 3 after 0003
+    assert NEEDS == 3
 
 
 @pytest.mark.docker
 def test_migrate_creates_schema_once(pg_url):
     s = PgStore(pg_url)
     try:
-        assert s.migrate() == {"applied": [1, 2]} and s.migrate() == {"applied": []}
-        assert s.schema("metatube") == (2, 1) and s.schema("walker") is None
+        assert s.migrate()["applied"] == [1, 2, 3] and s.migrate() == {"applied": []}
+        assert s.schema("metatube") == (3, 2) and s.schema("walker") is None
     finally:
         s.close()
 
@@ -59,11 +59,10 @@ NEUTRAL = ("destination", "pin", "collection", "publication_daily", "publication
 
 @pytest.mark.docker
 def test_0002_creates_beside_yt(pg_url):
-    apply_files(pg_url, [1])
+    apply_files(pg_url, [1, 2])  # a store migrated at Task 2's commit, or by a run of 0002 alone
     s = PgStore(pg_url)
     try:
-        assert s.schema("metatube") == (1, 1)
-        assert s.migrate() == {"applied": [2]} and s.schema("metatube") == (2, 1)
+        assert s.schema("metatube") == (2, 1)
         with s.transaction() as cur:
             cur.execute("SELECT c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                         "WHERE n.nspname = 'metatube' AND c.relname = 'yt_video'")
@@ -91,15 +90,20 @@ def _metatube_problem_0_7_1(found):
 
 
 @pytest.mark.docker
-def test_0_7_1_still_works_at_2_1(store):
-    assert store.schema("metatube") == (2, 1)
-    assert _metatube_problem_0_7_1(store.schema("metatube")) is None
-    with store.transaction() as cur:  # 0.7.1's own SQL
-        cur.execute("INSERT INTO metatube.channel (channel_id, title) VALUES (%s, %s) "
-                    "ON CONFLICT (channel_id) DO UPDATE SET title = EXCLUDED.title", ("UCa", "Alpha"))
-        cur.execute(ROW, ("UCa", "abc", "20261201-090000"))
-        cur.execute("SELECT video_id FROM metatube.yt_video")
-        assert cur.fetchall() == [("abc",)]
+def test_0_7_1_still_works_at_2_1(pg_url):
+    apply_files(pg_url, [1, 2])
+    s = PgStore(pg_url)
+    try:
+        assert s.schema("metatube") == (2, 1)
+        assert _metatube_problem_0_7_1(s.schema("metatube")) is None
+        with s.transaction() as cur:  # 0.7.1's own SQL
+            cur.execute("INSERT INTO metatube.channel (channel_id, title) VALUES (%s, %s) "
+                        "ON CONFLICT (channel_id) DO UPDATE SET title = EXCLUDED.title", ("UCa", "Alpha"))
+            cur.execute(ROW, ("UCa", "abc", "20261201-090000"))
+            cur.execute("SELECT video_id FROM metatube.yt_video")
+            assert cur.fetchall() == [("abc",)]
+    finally:
+        s.close()
 
 
 @pytest.mark.docker
@@ -144,13 +148,13 @@ def test_migrate_sets_lock_timeout_for_its_transaction(pg_url, monkeypatch):
     real = PgStore._apply_pending
 
     def spy(self, conn, files, lock_timeout):
-        real(self, conn, files, lock_timeout)
         seen.append(lock_timeout)
+        return real(self, conn, files, lock_timeout)
 
     monkeypatch.setattr(PgStore, "_apply_pending", spy)
     s = PgStore(pg_url)
     try:
-        assert s.migrate(lock_timeout="5s") == {"applied": [1, 2]} and seen == ["5s"]
+        assert s.migrate(lock_timeout="5s")["applied"] == [1, 2, 3] and seen == ["5s"]
         assert s.open().execute("SHOW lock_timeout").fetchone()[0] in ("0", "0ms")  # LOCAL: gone after the commit
     finally:
         s.close()
@@ -205,10 +209,10 @@ def test_two_migrates_at_once_apply_each_file_once(pg_url):
         t.start()
     for t in threads:
         t.join()
-    assert sorted([results[1]["applied"], results[2]["applied"]]) == [[], [1, 2]]
+    assert sorted([results[1]["applied"], results[2]["applied"]]) == [[], [1, 2, 3]]
     s = PgStore(pg_url)
     try:
-        assert s.schema("metatube") == (2, 1)
+        assert s.schema("metatube") == (3, 2)
     finally:
         s.close()
 
@@ -237,16 +241,6 @@ def test_check_passes_with_both_schemas(store, pg_url):
 
 
 @pytest.mark.docker
-def test_compat_2_says_update(store, pg_url):
-    migrate_walker(pg_url)
-    _update(store, "UPDATE metatube.schema_version SET compat = 2")
-    with pytest.raises(StoreError, match="update MetaTube"):
-        store.check()
-    with pytest.raises(StoreError, match="update MetaTube"):
-        store.migrate()
-
-
-@pytest.mark.docker
 def test_check_refuses_walker_of_other_compat(store, pg_url):
     migrate_walker(pg_url)
     _update(store, "UPDATE walker.schema_version SET compat = 2")
@@ -264,38 +258,27 @@ def test_newer_version_same_compat_is_fine(store, pg_url):
 
 
 @pytest.mark.docker
-def test_trigger_refuses_changing_or_removing_a_video_id(store):
-    _row(store)
-    for sql in ("UPDATE metatube.yt_video SET video_id = 'xyz'",
-                "UPDATE metatube.yt_video SET video_id = NULL",
-                "DELETE FROM metatube.yt_video",
-                "UPDATE metatube.yt_video SET run_id = 'other'",
-                "UPDATE metatube.yt_video SET episode = 'ep2'",
-                "UPDATE metatube.yt_video SET short_number = 2"):
-        with pytest.raises(psycopg.errors.RaiseException):
-            _update(store, sql)
-    _update(store, "UPDATE metatube.yt_video SET sidecar = '{\"title\": \"t\"}'::jsonb, published_at = now()")
-    with store.transaction() as cur:
-        cur.execute("SELECT video_id, sidecar FROM metatube.yt_video")
-        assert cur.fetchall() == [("abc", {"title": "t"})]
+def test_compat_3_says_update(store, pg_url):
+    migrate_walker(pg_url)
+    _update(store, "UPDATE metatube.schema_version SET compat = 3")
+    with pytest.raises(StoreError, match="update MetaTube"):
+        store.check()
+    with pytest.raises(StoreError, match="update MetaTube"):
+        store.migrate()
+    with pytest.raises(StoreError, match="update MetaTube"):
+        store.preview()
 
 
 @pytest.mark.docker
-def test_row_without_video_id_is_free(store):
-    _row(store, video_id=None)
-    _update(store, "UPDATE metatube.yt_video SET run_id = 'other'")
-    _update(store, "DELETE FROM metatube.yt_video")
-    _row(store, video_id=None)
-    _update(store, "UPDATE metatube.yt_video SET video_id = 'abc'")  # a first id is set freely
-
-
-@pytest.mark.docker
-def test_yt_video_cannot_be_truncated(store):
-    _row(store)
-    with pytest.raises(psycopg.errors.RaiseException) as e:
-        _update(store, "TRUNCATE metatube.yt_video")
-    assert str(plain_error(e.value)) == "yt_video cannot be truncated"
-    _update(store, "TRUNCATE metatube.yt_daily")  # only yt_video is guarded
+def test_compat_1_says_migrate(pg_url):
+    s = PgStore(pg_url)
+    try:
+        for files in ([1], [2]):  # a 0.7.1 store, then one at (2, 1)
+            apply_files(pg_url, files)
+            why, step = metatube_problem(s.schema("metatube"))
+            assert step == MIGRATE and "cutover" in why and "compat 1" in why
+    finally:
+        s.close()
 
 
 @pytest.mark.docker
@@ -304,68 +287,6 @@ def test_compat_below_one_also_says_update(store, pg_url):
     _update(store, "UPDATE metatube.schema_version SET compat = 0")
     with pytest.raises(StoreError, match="update MetaTube"):
         store.check()
-
-
-@pytest.mark.docker
-def test_channel_cannot_move(store):
-    _row(store)
-    store.register_channel("UCb", "Beta")
-    with pytest.raises(psycopg.errors.RaiseException):
-        _update(store, "UPDATE metatube.yt_video SET channel_id = 'UCb'")
-
-
-@pytest.mark.docker
-def test_trigger_allows_replace_only_with_matching_setting(store):
-    _row(store)
-    with pytest.raises(psycopg.errors.RaiseException):
-        with store.transaction() as cur:
-            cur.execute("SELECT set_config('metatube.replace_video_id', %s, true)", ("zzz",))
-            cur.execute("UPDATE metatube.yt_video SET video_id = 'xyz'")
-    with store.transaction() as cur:
-        cur.execute("SELECT set_config('metatube.replace_video_id', %s, true)", ("abc",))
-        cur.execute("UPDATE metatube.yt_video SET video_id = 'xyz'")
-    # the setting was local to that transaction: the new id is guarded again
-    with pytest.raises(psycopg.errors.RaiseException):
-        _update(store, "UPDATE metatube.yt_video SET video_id = 'abc'")
-
-
-@pytest.mark.docker
-def test_unknown_run_may_be_filled_once(store):
-    _row(store, run_id="")
-    _update(store, "UPDATE metatube.yt_video SET run_id = '20261201-100000'")
-    with pytest.raises(psycopg.errors.RaiseException):
-        _update(store, "UPDATE metatube.yt_video SET run_id = '20261202-100000'")
-
-
-@pytest.mark.docker
-def test_episode_rows_are_unique_despite_null_short_number(store):
-    _row(store, video_id=None)
-    with pytest.raises(psycopg.errors.UniqueViolation):
-        _row(store, video_id=None)
-
-
-@pytest.mark.docker
-def test_fk_violation_becomes_plain_message(store):
-    with pytest.raises(psycopg.errors.ForeignKeyViolation) as e:
-        _update(store, ROW, ("UCx", "abc", "r"))
-    msg = str(plain_error(e.value, profile="work"))
-    assert msg == "channel UCx is not registered; run channel register --profile work"
-
-
-@pytest.mark.docker
-def test_unique_video_id_and_trigger_become_plain_messages(store):
-    _row(store)
-    with pytest.raises(psycopg.errors.UniqueViolation) as e:
-        with store.transaction() as cur:
-            cur.execute(ROW.replace("'ep1'", "'ep2'"), ("UCa", "abc", "r"))
-    assert str(plain_error(e.value)) == "video abc is already recorded for another video"
-    with pytest.raises(psycopg.errors.RaiseException) as e:
-        _update(store, "DELETE FROM metatube.yt_video")
-    assert "abc" in str(plain_error(e.value)) and "deleted" in str(plain_error(e.value))
-    with pytest.raises(psycopg.errors.CheckViolation) as e:
-        _update(store, "INSERT INTO metatube.yt_playlist (channel_id, subject, series, lang, kind, title, "
-                       "description, privacy) VALUES ('UCa', 's', 'x', 'en', 'nope', 't', 'd', 'public')")
-    assert str(plain_error(e.value)) == "the store refused the write (integrity constraint violation)"
 
 
 @pytest.mark.docker
@@ -400,7 +321,7 @@ def test_store_status_json(configured_store, capsys):
     code, out = run(capsys, "store", "status")
     db = configured_store.db_url.rsplit("/", 1)[1]
     assert code == 0
-    assert out["server"] == f"127.0.0.1:55432/{db}" and out["metatube"] == {"version": 2, "compat": 1, "usable": True}
+    assert out["server"] == f"127.0.0.1:55432/{db}" and out["metatube"] == {"version": 3, "compat": 2, "usable": True}
     assert out["walker"]["usable"] is True and out["container"]["reachable"] is True
     assert out["sas_days_left"] is None and out["channels"] == []
     assert ":walker@" not in json.dumps(out) and "AccountKey" not in json.dumps(out)
@@ -417,8 +338,9 @@ def test_store_status_names_missing_container(configured_store, walker_dir_with,
 @pytest.mark.docker
 def test_store_migrate_cli(walker_dir_with, pg_url, capsys):
     walker_dir_with(config="store: {}\n", env=f"WALKER_STORE_URL={pg_url}\nWALKER_BLOB_CONNECTION=x\n")
-    assert run(capsys, "store", "migrate") == (0, {"applied": [1, 2], "version": 2})
-    assert run(capsys, "store", "migrate") == (0, {"applied": [], "version": 2})
+    code, out = run(capsys, "store", "migrate")
+    assert code == 0 and out["applied"] == [1, 2, 3] and out["version"] == 3 and "cutover" in out
+    assert run(capsys, "store", "migrate") == (0, {"applied": [], "version": 3})
 
 
 @pytest.mark.docker
@@ -431,18 +353,215 @@ def test_neutral_keys_become_plain_messages(store):
     with pytest.raises(psycopg.errors.UniqueViolation) as e:
         _update(store, coll, ("y",))
     assert str(plain_error(e.value)) == "playlist PL1 is already recorded for another series"
-    # publication comes with 0003: a stand-in with its post key and its named check
-    with pytest.raises(psycopg.errors.UniqueViolation) as e, store.transaction() as cur:
-        cur.execute("CREATE TEMP TABLE publication (platform text, post_id text, UNIQUE (platform, post_id)) "
-                    "ON COMMIT DROP")
-        cur.execute("INSERT INTO publication VALUES ('youtube', 'abc'), ('youtube', 'abc')")
-    assert str(plain_error(e.value)) == "video abc is already recorded for another video"
-    with pytest.raises(psycopg.errors.CheckViolation) as e, store.transaction() as cur:
-        cur.execute("CREATE TEMP TABLE publication (post_id text, status text, CONSTRAINT "
-                    "publication_draft_iff_no_post CHECK ((post_id IS NULL) = (status = 'draft'))) ON COMMIT DROP")
-        cur.execute("INSERT INTO publication VALUES (NULL, 'live')")
-    assert str(plain_error(e.value)) == "a publication without a post id is a draft, and one with a post id is not"
     with pytest.raises(psycopg.errors.UniqueViolation) as e:  # an analytics key holds post_id among others
         _update(store, "INSERT INTO metatube.publication_daily (platform, post_id, day) VALUES "
                        "('youtube', 'abc', '2027-01-01'), ('youtube', 'abc', '2027-01-01')")
     assert str(plain_error(e.value)) == "the store refused the write (integrity constraint violation)"
+
+
+# -- publication: the guard and the revisions (a store at (3, 2)) -------------------------------------------------
+
+RUN = "20261201-090000"
+SHA = "a" * 64
+
+
+def _pub(store, post_id="abc", *, episode="ep1", run_id=RUN, channel="UCa", sidecar=None, **kw):
+    return seed_publication(store.url, channel, subject="sub", series="ser", episode=episode, run_id=run_id,
+                            post_id=post_id, sidecar={"title": "t"} if sidecar is None else sidecar, **kw)
+
+
+def _refused(store, sql, params=(), setting=None):
+    """The guard's words for a refused statement (plain_error drops the `metatube: ` prefix)."""
+    with pytest.raises(psycopg.errors.RaiseException) as e, store.transaction() as cur:
+        if setting:
+            cur.execute("SELECT set_config('metatube.remove_post_id', %s, true)", (setting,))
+        cur.execute(sql, params)
+    return str(plain_error(e.value))
+
+
+def _revisions(store, pid):
+    with store.transaction() as cur:
+        cur.execute("SELECT kind, changed, post_id, title, description, tags, platform_meta, by "
+                    "FROM metatube.publication_revision WHERE publication_id = %s ORDER BY id", (pid,))
+        return cur.fetchall()
+
+
+def _row_values(store, pid):
+    with store.transaction() as cur:
+        cur.execute("SELECT post_id, title, description, tags, platform_meta FROM metatube.publication "
+                    "WHERE id = %s", (pid,))
+        return cur.fetchone()
+
+
+INSERT_RAW = ("INSERT INTO metatube.publication (destination_id, platform, subject, lang, run_id, post_id, status, "
+              "rendition_id) SELECT id, platform, 'raw', 'en', 'r', %s, %s, %s FROM metatube.destination "
+              "WHERE platform = %s")
+
+
+@pytest.mark.docker
+def test_post_id_never_changes_or_goes(store):
+    _pub(store)
+    assert _refused(store, "UPDATE metatube.publication SET post_id = 'xyz'") == "post abc cannot be changed or removed"
+    assert (_refused(store, "UPDATE metatube.publication SET post_id = NULL, status = 'draft'")
+            == "post abc cannot be changed or removed")
+    assert _refused(store, "DELETE FROM metatube.publication") == "post abc cannot be deleted"
+
+
+@pytest.mark.docker
+def test_draft_is_free_but_stays_a_draft(store):
+    pid = _pub(store, post_id=None)
+    _update(store, "UPDATE metatube.publication SET title = 'new', run_id = 'other'")
+    assert (_refused(store, "UPDATE metatube.publication SET status = 'live'")
+            == f"draft {pid} has no post id, so its status stays draft")
+    _update(store, "DELETE FROM metatube.publication")
+    with pytest.raises(psycopg.errors.CheckViolation) as e:
+        _update(store, INSERT_RAW, (None, "live", None, "youtube"))
+    assert str(plain_error(e.value)) == "a publication without a post id is a draft, and one with a post id is not"
+
+
+@pytest.mark.docker
+def test_publication_cannot_be_truncated(store):
+    _pub(store)
+    for sql in ("TRUNCATE metatube.publication CASCADE",
+                "TRUNCATE metatube.publication, metatube.publication_revision"):
+        with pytest.raises(psycopg.errors.RaiseException) as e:
+            _update(store, sql)
+        assert str(plain_error(e.value)) == "publication cannot be truncated"
+    with store.transaction() as cur:
+        cur.execute("SELECT post_id FROM metatube.publication")
+        assert cur.fetchall() == [("abc",)]
+
+
+@pytest.mark.docker
+def test_key_cannot_move(store):
+    _pub(store)
+    _pub(store, post_id="def", channel="UCb")  # a second YouTube destination
+    moved = "post abc cannot be moved to another destination, key or run"
+    for change in ("destination_id = (SELECT id FROM metatube.destination WHERE account_id = 'UCb')",
+                   "subject = 'other'", "series = 'other'", "episode = 'ep2'", "lang = 'hi'", "short_number = 1",
+                   f"rendition_id = '{SHA}'", "run_id = 'other'"):
+        assert _refused(store, f"UPDATE metatube.publication SET {change} WHERE post_id = 'abc'") == moved, change
+
+
+@pytest.mark.docker
+def test_unknown_run_may_be_filled_once(store):
+    _pub(store, run_id="")
+    _update(store, "UPDATE metatube.publication SET run_id = '20261201-100000'")
+    assert (_refused(store, "UPDATE metatube.publication SET run_id = '20261202-100000'")
+            == "post abc cannot be moved to another destination, key or run")
+
+
+@pytest.mark.docker
+def test_removed_only_with_setting_and_then_frozen(store):
+    _pub(store)
+    remove = "UPDATE metatube.publication SET status = 'removed'"
+    assert _refused(store, remove) == "post abc can be removed only by replace-deleted"
+    assert _refused(store, remove, setting="zzz") == "post abc can be removed only by replace-deleted"
+    with store.transaction() as cur:
+        cur.execute("SELECT set_config('metatube.remove_post_id', %s, true)", ("abc",))
+        cur.execute(remove)
+    for sql in ("UPDATE metatube.publication SET title = 'again'", "UPDATE metatube.publication SET status = 'live'",
+                "DELETE FROM metatube.publication"):
+        assert "abc" in _refused(store, sql, setting="abc")
+    assert _refused(store, "UPDATE metatube.publication SET title = 'x'") == "post abc was removed and cannot change"
+
+
+@pytest.mark.docker
+def test_key_unique_among_rows_not_removed(store):
+    _pub(store)
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        _pub(store, post_id="def")
+    with pytest.raises(psycopg.errors.UniqueViolation):  # drafts too: short_number and rendition_id NULLS NOT DISTINCT
+        _pub(store, post_id=None)
+    with store.transaction() as cur:
+        cur.execute("SELECT set_config('metatube.remove_post_id', 'abc', true)")
+        cur.execute("UPDATE metatube.publication SET status = 'removed'")
+    _pub(store, post_id="def")
+    with store.transaction() as cur:
+        cur.execute("SELECT post_id, status FROM metatube.publication ORDER BY id")
+        assert cur.fetchall() == [("abc", "removed"), ("def", "live")]
+
+
+@pytest.mark.docker
+def test_post_id_unique_per_platform(store):
+    _pub(store)
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        _pub(store, episode="ep2")
+    store.register_destination("linkedin", "urn:li:person:1", "Me")
+    _update(store, INSERT_RAW, ("abc", "live", None, "linkedin"))  # the same id on another platform
+
+
+@pytest.mark.docker
+def test_rendition_id_must_be_a_sha256(store):
+    store.register_destination("youtube", "UCa", "Alpha")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        _update(store, INSERT_RAW, ("abc", "live", "nope", "youtube"))
+    _update(store, INSERT_RAW, ("abc", "live", SHA, "youtube"))
+
+
+@pytest.mark.docker
+def test_revision_kinds_and_changed(store):
+    pid = _pub(store, post_id=None, sidecar={"title": "t", "privacy": "private"})
+    assert _revisions(store, pid) == []
+    steps = [
+        ("post_id = 'abc', status = 'live', title = 't2'", ("posted", [])),
+        ("title = 't3'", ("edited", ["title"])),
+        ("platform_meta = platform_meta || '{\"privacy\": \"public\"}'", ("edited", ["platform_meta"])),
+        ("platform_meta = '{\"privacy\": \"unlisted\"}', title = 't4'", ("edited", ["title", "platform_meta"])),
+        ("posted_at = now()", None),
+        ("url = 'https://example.com/x'", None),
+        ("metadata_updated_at = now()", None),
+    ]
+    for change, expect in steps:
+        before = len(_revisions(store, pid))
+        _update(store, f"UPDATE metatube.publication SET {change}")
+        revs = _revisions(store, pid)
+        if expect is None:
+            assert len(revs) == before, change
+            continue
+        assert len(revs) == before + 1 and revs[-1][:2] == expect, change
+        assert revs[-1][2:7] == _row_values(store, pid), change  # the row's values after the change
+
+
+@pytest.mark.docker
+def test_promotion_writes_no_revision(store):
+    pid = _pub(store, sidecar={"title": "t", "publish_at": "2099-01-01T00:00:00Z"})
+    with store.transaction() as cur:
+        cur.execute("SELECT status FROM metatube.publication")
+        assert cur.fetchone() == ("scheduled",)
+    assert [r[0] for r in _revisions(store, pid)] == ["posted"]
+    _update(store, "UPDATE metatube.publication SET status = 'live'")
+    assert [r[0] for r in _revisions(store, pid)] == ["posted"]
+
+
+@pytest.mark.docker
+def test_revision_by(store):
+    pid = _pub(store)
+    _update(store, "UPDATE metatube.publication SET title = 'by metatube'")
+    assert _revisions(store, pid)[-1][7] == BY
+    conn = store.open()  # the same session: metatube.by was defined there and reads '' now
+    assert conn.execute("SELECT current_setting('metatube.by', true), session_user").fetchone()[0] == ""
+    conn.execute("UPDATE metatube.publication SET description = 'autocommit'")
+    by = _revisions(store, pid)[-1][7]
+    assert by == conn.execute("SELECT session_user").fetchone()[0] and by != ""
+
+
+@pytest.mark.docker
+def test_revisions_are_append_only(store):
+    pid = _pub(store)
+    for sql in ("UPDATE metatube.publication_revision SET title = 'x'", "DELETE FROM metatube.publication_revision",
+                "TRUNCATE metatube.publication_revision"):
+        with pytest.raises(psycopg.errors.RaiseException) as e:
+            _update(store, sql)
+        assert "revision" in str(plain_error(e.value))
+    _update(store, "INSERT INTO metatube.publication_revision (publication_id, kind, post_id, platform_meta, changed, "
+                   "by) VALUES (%s, 'applied', 'abc', '{}', '{title}', 'test')", (pid,))
+    assert [r[0] for r in _revisions(store, pid)] == ["posted", "applied"]
+
+
+@pytest.mark.docker
+def test_unique_post_id_becomes_plain_message(store):
+    _pub(store)
+    with pytest.raises(psycopg.errors.UniqueViolation) as e:
+        _pub(store, episode="ep2")
+    assert str(plain_error(e.value)) == "video abc is already recorded for another video"

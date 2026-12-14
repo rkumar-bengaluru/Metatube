@@ -20,6 +20,122 @@ def apply_files(url: str, numbers) -> None:
             conn.execute(files[n].read_text(encoding="utf-8"))
 
 
+V1_RUN = "20261201-090000"
+V1_TIME = "2026-12-01 09:00:00+00"  # every seeded time, so two seeds are equal row for row
+V1_LIVE = ("vidA1", "vidS1", "vidS2", "vidB1", "vidU", "vidT", "vidD")
+V1_SCHEDULED = ("vidP",)
+V1_ORPHAN = "vidGone"  # analytics of a video no row holds
+
+
+def seed_v1(url: str) -> dict[str, int]:
+    """A 0.7.1 store (file 1) written through 0.7.1's own SQL: two channels; on channel A an episode cut and its
+    Shorts 1 and 2 of one run; the same run's cut on channel B; a draft whose sidecar says `video_id: null`; a row of
+    run ''; a scheduled row (publish_at next year); a row whose tags is a string; a row whose uploaded_at is a bare
+    date; pins, one with blank_caption; an episodes playlist with an id and a shorts playlist without; daily, traffic
+    and retention rows of two ids, one held by no row. Times are pinned afterwards. Returns the expected counts."""
+    apply_files(url, [1])
+    next_year = datetime.now(UTC).year + 1
+    base = {"description": "d", "tags": ["a", "b"], "privacy": "public", "category_id": "28",
+            "uploaded_at": "2026-11-01T10:00:00+05:30"}
+    rows = [  # channel, episode, run_id, short_number, video_id, sidecar
+        ("UCa", "ep1", V1_RUN, None, "vidA1", {**base, "title": "Episode one"}),
+        ("UCa", "ep1", V1_RUN, 1, "vidS1", {**base, "title": "Short one"}),
+        ("UCa", "ep1", V1_RUN, 2, "vidS2", {**base, "title": "Short two"}),
+        ("UCb", "ep1", V1_RUN, None, "vidB1", {**base, "title": "Episode one on B"}),
+        ("UCa", "ep2", V1_RUN, None, None, {"title": "A draft", "video_id": None, "privacy": "private"}),
+        ("UCa", "ep3", "", None, "vidU", {**base, "title": "Run unknown"}),
+        ("UCa", "ep4", V1_RUN, None, "vidP", {**base, "title": "Scheduled", "privacy": "private",
+                                              "publish_at": f"{next_year}-06-01T10:00:00Z"}),
+        ("UCa", "ep5", V1_RUN, None, "vidT", {**base, "title": "String tags", "tags": "a, b"}),
+        ("UCa", "ep6", V1_RUN, None, "vidD", {**base, "title": "Bare date", "uploaded_at": "2026-11-02"}),
+    ]
+    with psycopg.connect(url, autocommit=True) as conn, conn.transaction():
+        cur = conn.cursor()
+        for cid, title in (("UCa", "Alpha"), ("UCb", "Beta")):
+            cur.execute("INSERT INTO metatube.channel (channel_id, title) VALUES (%s, %s) "
+                        "ON CONFLICT (channel_id) DO UPDATE SET title = EXCLUDED.title", (cid, title))
+        for cid, episode, run_id, short, vid, sidecar in rows:
+            cur.execute("INSERT INTO metatube.yt_video (channel_id, subject, series, episode, lang, run_id, "
+                        "short_number, sidecar, video_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                        (cid, "sub", "ser", episode, "en", run_id, short,
+                         Jsonb({**sidecar, "video_id": vid} if vid else sidecar), vid))
+        for episode, pin_run, blank in (("ep1", V1_RUN, False), ("ep2", None, True)):
+            cur.execute("INSERT INTO metatube.yt_pin (channel_id, subject, series, episode, lang, pin_run, "
+                        "blank_caption) VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                        "ON CONFLICT (channel_id, subject, series, episode, lang) DO UPDATE SET "
+                        "pin_run = EXCLUDED.pin_run, blank_caption = EXCLUDED.blank_caption",
+                        ("UCa", "sub", "ser", episode, "en", pin_run, blank))
+        for kind, pid, privacy, added in (("episodes", "PLa", "public", ["vidA1", "vidU"]),
+                                          ("shorts", None, "unlisted", [])):
+            cur.execute("INSERT INTO metatube.yt_playlist (channel_id, subject, series, lang, kind, "
+                        "playlist_id, title, description, privacy, added) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                        "ON CONFLICT (channel_id, subject, series, lang, kind) DO UPDATE SET "
+                        "playlist_id = EXCLUDED.playlist_id, title = EXCLUDED.title, "
+                        "description = EXCLUDED.description, privacy = EXCLUDED.privacy, added = EXCLUDED.added",
+                        ("UCa", "sub", "ser", "en", kind, pid, f"Ser {kind}", "about", privacy, Jsonb(added)))
+        for vid, days in (("vidA1", ("2026-12-01", "2026-12-02")), (V1_ORPHAN, ("2026-11-20",))):
+            for day in days:
+                cur.execute("INSERT INTO metatube.yt_daily (video_id, day, views, engaged_views, minutes, avd_s, avp, "
+                            "likes, shares, comments, subs_gained) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                            "%s) ON CONFLICT (video_id, day) DO UPDATE SET views = EXCLUDED.views",
+                            (vid, day, 10, 8, 1.5, 9.0, 40.0, 1, 0, 0, 0))
+            cur.execute("INSERT INTO metatube.yt_traffic (video_id, source, views, start_day, end_day) "
+                        "VALUES (%s, %s, %s, %s, %s)", (vid, "SHORTS", 7, "2026-11-01", "2026-12-02"))
+            cur.execute("INSERT INTO metatube.yt_retention (video_id, views_at_fetch, points) VALUES "
+                        "(%s, (SELECT sum(views) FROM metatube.yt_daily WHERE video_id = %s), %s)",
+                        (vid, vid, Jsonb([[0.0, 1.0], [1.0, 0.4]])))
+        for sql in ("UPDATE metatube.channel SET added_at = %s",
+                    ("UPDATE metatube.yt_video SET sidecar_updated_at = %s, first_seen_at = %s, "
+                     "published_at = CASE WHEN video_id IS NULL THEN NULL ELSE %s::timestamptz END"),
+                    "UPDATE metatube.yt_daily SET fetched_at = %s", "UPDATE metatube.yt_traffic SET fetched_at = %s",
+                    "UPDATE metatube.yt_retention SET fetched_at = %s"):
+            cur.execute(sql, (V1_TIME,) * sql.count("%s"))
+    return {"channel": 2, "yt_video": len(rows), "yt_video_with_id": sum(1 for r in rows if r[4]), "yt_pin": 2,
+            "yt_playlist": 2, "yt_daily": 3, "yt_traffic": 2, "yt_retention": 2}
+
+
+def fingerprint(url: str) -> dict:
+    """The `metatube` schema as it stands: columns, constraints, indexes, triggers, functions, views and every
+    table's rows ordered by primary key (`schema_version.applied_at` left out)."""
+    q = {
+        "columns": "SELECT table_name, column_name, data_type, is_nullable, column_default, is_identity "
+                   "FROM information_schema.columns WHERE table_schema = 'metatube' "
+                   "ORDER BY table_name, ordinal_position",
+        "constraints": "SELECT c.relname, k.conname, pg_get_constraintdef(k.oid) FROM pg_constraint k "
+                       "JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+                       "WHERE n.nspname = 'metatube' ORDER BY 1, 2",
+        "indexes": "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'metatube' ORDER BY 1",
+        "triggers": "SELECT c.relname, t.tgname, pg_get_triggerdef(t.oid) FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'metatube' AND NOT t.tgisinternal ORDER BY 1, 2",
+        "functions": "SELECT p.proname, pg_get_functiondef(p.oid) FROM pg_proc p "
+                     "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'metatube' ORDER BY 1",
+        "views": "SELECT c.relname, pg_get_viewdef(c.oid) FROM pg_class c "
+                 "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'metatube' AND c.relkind = 'v' "
+                 "ORDER BY 1",
+    }
+    out: dict = {}
+    with psycopg.connect(url, autocommit=True) as conn:
+        for name, sql in q.items():
+            out[name] = conn.execute(sql).fetchall()
+        tables = [r[0] for r in conn.execute(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'metatube' AND c.relkind = 'r' ORDER BY 1").fetchall()]
+        for table in tables:
+            pk = [r[0] for r in conn.execute(
+                "SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid "
+                "AND a.attnum = ANY (i.indkey) WHERE i.indrelid = %s::regclass AND i.indisprimary "
+                "ORDER BY array_position(i.indkey::int2[], a.attnum)", (f"metatube.{table}",)).fetchall()]
+            if table == "schema_version":
+                out["rows:schema_version"] = conn.execute(
+                    "SELECT version, compat FROM metatube.schema_version ORDER BY 1, 2").fetchall()
+                continue
+            order = ", ".join(pk) if pk else "1"
+            out[f"rows:{table}"] = conn.execute(f"SELECT * FROM metatube.{table} ORDER BY {order}").fetchall()
+    return out
+
+
 def seed_publication(url: str, channel: str, *, subject: str, series: str = "", episode: str = "", lang: str = "en",
                      run_id: str, short: int | None = None, post_id: str | None = None,
                      sidecar: dict | None = None) -> int:

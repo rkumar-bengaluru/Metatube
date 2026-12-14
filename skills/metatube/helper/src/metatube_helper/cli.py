@@ -1025,8 +1025,9 @@ def cmd_store_migrate(a: argparse.Namespace) -> int:
     try:
         store = PgStore(_store_settings().db_url)
         try:
-            result = store.migrate()
-            version = store.schema("metatube")[0]
+            result = store.preview() if a.dry_run else store.migrate()
+            found = store.schema("metatube")
+            version = found[0] if found else None
         finally:
             store.close()
     except StoreError as exc:
@@ -1330,7 +1331,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--repo", default=None); c.set_defaults(fn=cmd_analytics_report)
     s = sub.add_parser("store", help="the shared store (Walker's Postgres + Azure Blob)")
     st = s.add_subparsers(dest="action", required=True)
-    leaf(st, "migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)
+    c = leaf(st, "migrate", help="create or update the metatube schema")
+    c.add_argument("--dry-run", action="store_true", help="say what would change; take no lock, run no file")
+    c.set_defaults(fn=cmd_store_migrate)
     leaf(st, "status", help="the store's schemas, container and channels").set_defaults(fn=cmd_store_status)
     c = leaf(st, "import", help="a Walker source's metatube.yaml and sidecar files into the store (dry run)")
     c.add_argument("source"); c.add_argument("--execute", action="store_true")
