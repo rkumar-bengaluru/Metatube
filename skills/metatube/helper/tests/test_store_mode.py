@@ -406,3 +406,25 @@ def test_promote_due_counts_what_it_promoted(store_src):
         assert publications.promote_due(store) == 1 and publications.promote_due(store) == 0
     finally:
         store.close()
+
+
+@pytest.mark.docker
+def test_failed_promotion_is_a_warning_not_a_failure(store_src, capsys, monkeypatch, tmp_path):
+    from metatube_helper.store import publications
+    from metatube_helper.store.settings import StoreError
+
+    def busy(store):
+        raise StoreError("the store refused the write (lock not available)")
+
+    monkeypatch.setattr(publications, "promote_due", busy)
+    _scheduled(store_src, "ep1", "2026-01-01T10:00:00Z")
+    _stored_run(store_src, "ep2")
+    code, out = run(capsys, "walker-status", str(store_src.src))
+    assert code == 0 and ep(out, "ep2")["status"] == "ready"
+    assert out["store_warnings"] == [("scheduled videos whose time has passed were not marked live: the store refused "
+                                      "the write (lock not available)")]
+    draft = write_p(tmp_path / "draft.yaml", SIDECAR)  # a write still works
+    target = eps_home(tmp_path) / "ep2" / "video" / "en" / R1 / "cube-gs-ep2.yaml"
+    code, out = run(capsys, "write-sidecar", str(target), "--from", str(draft))
+    assert code == 0 and out["written"] is True and "store_warnings" in out
+    assert _statuses(store_src.db_url)[0] == {"ep1": "scheduled", "ep2": "draft"}

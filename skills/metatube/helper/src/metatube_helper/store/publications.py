@@ -88,7 +88,8 @@ def replace(cur, dest: int, key, old: str, new: str, sidecar: dict) -> None:
     cur.execute("SELECT set_config('metatube.remove_post_id', %s, true)", (old,))
     # Remove first, then insert: publication_key is unique only among rows not removed, so the key is free only once
     # the old row is 'removed'. The other way round, the insert fails with a unique violation.
-    cur.execute(f"UPDATE metatube.publication SET status = 'removed' WHERE {KEY_WHERE} AND post_id = %s",
+    cur.execute("/* removed before the new row is inserted: publication_key is unique only among rows not removed */ "
+                f"UPDATE metatube.publication SET status = 'removed' WHERE {KEY_WHERE} AND post_id = %s",
                 (*key_params(dest, key), old))
     if cur.rowcount != 1:
         raise StoreError(f"the store's row does not hold video {old}; nothing was replaced")

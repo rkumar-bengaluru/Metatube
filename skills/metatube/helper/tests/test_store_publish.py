@@ -388,3 +388,18 @@ def test_update_execute_records_only_what_it_sent(env, capsys):
     row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar=SIDE)
     assert run(capsys, "update", str(env.target), "--execute")[0] == 0
     assert revisions(env)[-1] == ("applied", "abcDEF12345", "New title", None, None, ["title"])
+
+
+def test_update_execute_keeps_youtubes_exit_when_recording_fails(env, capsys, monkeypatch):
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar=SIDE)
+    baseline = revisions(env)
+
+    def refused(*a, **k):
+        raise StoreError("the store refused the write (connection exception)")
+
+    monkeypatch.setattr(store_source, "record_applied", refused)
+    code, out = run(capsys, "update", str(env.target), "--execute")
+    assert code == 0 and out["returncode"] == 0 and env.studio.calls[-1][-1] == "abcDEF12345"
+    assert out["warnings"] == [("YouTube has the update; recording it in the store failed: the store refused the "
+                                "write (connection exception)")]
+    assert revisions(env) == baseline

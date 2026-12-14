@@ -70,6 +70,9 @@ CLIENT_SECRETS = Path.home() / ".config" / "ytstudio-cli" / "client_secrets.json
 
 
 def _emit(payload: Any, code: int = 0) -> int:
+    held = [w for ctx in {id(c): c for c in _CTX.values() if c is not None}.values() for w in getattr(ctx, "warnings", [])]
+    if held and isinstance(payload, dict):  # the store's own warnings (a promotion that failed), once per command
+        payload = {**payload, "store_warnings": held}
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(to_jsonable(payload), ensure_ascii=False, indent=2))
     return code
