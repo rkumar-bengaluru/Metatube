@@ -56,7 +56,7 @@ hand only to set `pin_run`, or to remove a wrong `video_id` after `walker-sync` 
 ## In store mode
 
 When Walker's `config.yaml` has `store:` (see the README's **Shared store**), a Walker source's sidecars live in the
-store: one row per video per channel (the store's `metatube.yt_video` table), and **the row is the truth**. The file
+store: one row per video per channel (a row of the store's `metatube.publication` table), and **the row is the truth**. The file
 `<stem>.yaml` next to a video, when its run folder is on this machine, mirrors one channel's row: the channel at the
 top of the exported `metatube.yaml` (`channel:`), else MetaTube's configured `channel_id`. `write-sidecar` and
 `set-video-id` write the row first and then that file; other channels' sidecars exist only in their rows. The
