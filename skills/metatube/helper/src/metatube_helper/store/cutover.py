@@ -9,8 +9,8 @@ from datetime import datetime
 from metatube_helper.platforms import youtube
 
 # 0003's first statement, which PgStore.migrate also runs before it counts: the counts then see every write in flight
-LOCK = ("LOCK TABLE metatube.channel, metatube.yt_video, metatube.yt_pin, metatube.yt_playlist, metatube.yt_daily, "
-        "metatube.yt_traffic, metatube.yt_retention IN EXCLUSIVE MODE;")
+LOCK = ("LOCK TABLE metatube.channel, metatube.yt_video, metatube.yt_pin, metatube.yt_playlist, metatube.yt_daily,\n"
+        "  metatube.yt_traffic, metatube.yt_retention IN EXCLUSIVE MODE;")
 
 _ANALYTICS = ("daily", "traffic", "retention")
 BEFORE = {"channel": "metatube.channel", "yt_video": "metatube.yt_video",
@@ -120,7 +120,7 @@ def notes(cur, videos: list[tuple] | None = None, orphans: int | None = None) ->
         (bad_publish, _plural(bad_publish, "publish_at is", "publish_at values are") + " not a time with an offset; "
                       "kept as written, read as no schedule"),
         (bad_upload, _plural(bad_upload, "uploaded_at is", "uploaded_at values are") + " not a time with an offset; "
-                     "kept as written, posted_at stays YouTube's published_at"),
+                     "kept as written, posted_at comes from YouTube's published_at alone"),
         (wrong_type, _plural(wrong_type, "title, description or tags field is", "title, description or tags fields "
                      "are") + " of another type; kept in platform_meta"),
         (no_id, _plural(no_id, "playlist has", "playlists have") + " no id yet; kept with platform_id NULL"),

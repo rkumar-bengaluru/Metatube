@@ -99,6 +99,7 @@ sees runs Walker synced there whose folder this machine no longer has. Plain fol
 - `store status` (read-only) shows the schemas, the container, the channels and the destinations; run it whenever a command refuses
   with "the shared store cannot be used". `store migrate` sets up MetaTube's tables (once per store).
 - **Updating to 2.0.0** (MetaTube's tables become platform-neutral; do this once per store, before Walker Studio 1.1):
+  update MetaTube to 2.0.0 on every computer, then run `store migrate` once from one of them.
   1. Close Walker Studio on both computers and pick a quiet time.
   2. Take `pg_dump --schema=metatube` and run `store export` for every source.
   3. Run `store migrate --dry-run`: it reads only, locks nothing, and shows what each row will become.
@@ -106,9 +107,10 @@ sees runs Walker synced there whose folder this machine no longer has. Plain fol
      queue behind its last step), then blocks other MetaTube writes while it runs. If it cannot get its locks, it
      says to try again and changes nothing. A point-in-time restore of the database is the last resort.
 
-  A machine still on 0.7.1 then refuses every store command, and its `store status` says the store refused a read:
-  update it to 2.0.0. A promotion of a scheduled video to live that fails is a `store_warnings` entry in a command's
-  output, not a failure. An import is all or nothing; a pin or playlist recorded between its plan and its apply
+  A computer still on 0.7.1 then refuses every store command ("update MetaTube"), and its `store status` reports a
+  refused read (`UndefinedTable`) with a network next step: that means "update MetaTube", not a network problem.
+  A promotion of a scheduled video to live that fails is a `store_warnings` entry in a command's output, not a
+  failure. An import is all or nothing; a pin or playlist recorded between its plan and its apply
   ("recorded meanwhile") fails it: run it again.
 - **Import first.** A source whose `metatube.yaml` was written by hand or by MetaTube 0.6 must be imported before any
   store-mode command will export it: `store import SOURCE` (dry run: each item `insert`, `unchanged` or

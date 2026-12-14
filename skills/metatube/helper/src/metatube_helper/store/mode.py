@@ -37,7 +37,8 @@ def is_store_source(folder: Path) -> bool:
 
 def open_context(profile: str, channel: str | None) -> StoreContext:
     """Open and check the configured store (StoreError when it cannot be used), promote the scheduled posts whose time
-    has passed (a failed promotion is a warning: the command still runs, and the next one promotes), and settle the command's channel (RuntimeError when the profile's channel cannot be told)."""
+    has passed (a failed promotion is a warning: the command still runs, and the next one promotes), and settle the
+    command's channel (RuntimeError when the profile's channel cannot be told)."""
     from metatube_helper.channel import default_channel
     from metatube_helper.store.publications import promote_due
     from metatube_helper.store.rows import PgStore

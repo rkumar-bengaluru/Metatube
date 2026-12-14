@@ -203,10 +203,11 @@ def fetch_one(ctx, row: dict, days: int, today: date, run, run_py, profile) -> d
                 cur.execute("INSERT INTO metatube.publication_daily (platform, post_id, day, views, engaged_views, "
                             "minutes, avd_s, avp, likes, shares, comments, subs_gained) "
                             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                            "ON CONFLICT (platform, post_id, day) DO UPDATE SET views = EXCLUDED.views, engaged_views = "
-                            "EXCLUDED.engaged_views, minutes = EXCLUDED.minutes, avd_s = EXCLUDED.avd_s, avp = "
-                            "EXCLUDED.avp, likes = EXCLUDED.likes, shares = EXCLUDED.shares, comments = "
-                            "EXCLUDED.comments, subs_gained = EXCLUDED.subs_gained, fetched_at = now()",
+                            "ON CONFLICT (platform, post_id, day) DO UPDATE SET views = EXCLUDED.views, "
+                            "engaged_views = EXCLUDED.engaged_views, minutes = EXCLUDED.minutes, "
+                            "avd_s = EXCLUDED.avd_s, avp = EXCLUDED.avp, likes = EXCLUDED.likes, "
+                            "shares = EXCLUDED.shares, comments = EXCLUDED.comments, subs_gained = EXCLUDED.subs_gained, "
+                            "fetched_at = now()",
                             (YT, vid, d.day, d.views, d.engaged_views, d.minutes, d.avd_s, d.avp, d.likes, d.shares,
                              d.comments, d.subs_gained))
             cur.execute("DELETE FROM metatube.publication_traffic WHERE platform = %s AND post_id = %s", (YT, vid))

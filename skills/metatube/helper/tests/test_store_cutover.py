@@ -100,7 +100,8 @@ def _in_thread(fn):
 def test_0003_starts_with_the_lock_migrate_takes():
     text = (MIGRATIONS / "0003_cutover.sql").read_text(encoding="utf-8")
     body = [line for line in text.splitlines() if line.strip() and not line.startswith("--")]
-    assert body[0] == cutover.LOCK
+    first = "\n".join(body)
+    assert first[:first.index(";") + 1] == cutover.LOCK
 
 
 @pytest.mark.docker
@@ -280,6 +281,16 @@ def test_rows_map_column_by_column(pg_url):
         assert n[11:14] == (o[9], o[10], o[11])
         sidecar = {k: v for k, v in o[8].items() if not (k == "video_id" and v is None)}
         assert youtube.join(Metadata(*n[14:18]), n[7]) == sidecar
+
+
+@pytest.mark.docker
+def test_posted_at_falls_back_to_an_offset_uploaded_at(pg_url):
+    seed_v1(pg_url)
+    _q(pg_url, "UPDATE metatube.yt_video SET published_at = NULL WHERE video_id IN ('vidA1', 'vidD')")
+    _migrate(pg_url)
+    posted = dict(_q(pg_url, "SELECT post_id, posted_at FROM metatube.publication WHERE post_id IN ('vidA1', 'vidD')"))
+    assert posted["vidA1"] == youtube.offset_time("2026-11-01T10:00:00+05:30")  # no published_at: uploaded_at
+    assert posted["vidD"] is None  # a bare date is no time
 
 
 @pytest.mark.docker

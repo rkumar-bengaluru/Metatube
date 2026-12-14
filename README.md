@@ -240,6 +240,9 @@ Walker may rely on, are in [`docs/reference/store-schema.md`](docs/reference/sto
 
 - `metatube-helper store status` shows the store, its schemas, the known channels and destinations, and how the
   container is reached (the SAS days left, or "service principal"); `store migrate` sets up MetaTube's tables.
+- Updating to 2.0.0 moves MetaTube's tables to platform-neutral ones: update MetaTube to 2.0.0 on every computer,
+  then run `store migrate` once from one of them. A computer still on 0.7.1 then refuses the store; its `store
+  status` reports a refused read, which means "update MetaTube", not a network problem.
 - The container is reached in one of two ways, both from the same places Walker reads its other store keys (the
   environment, then Walker's `~/.walker/.env`). With a SAS, `WALKER_BLOB_URL` carries the token
   (`https://<account>.blob.core.windows.net/<container>?<sas>`) and expires with it. With a service principal,

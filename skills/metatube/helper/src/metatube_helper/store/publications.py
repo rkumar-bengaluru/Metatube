@@ -148,7 +148,8 @@ def posts_of(cur, dest: int, subject: str, series: str) -> list[tuple[str, str, 
 
 def channels_with_row(cur, key) -> list[str]:
     """The YouTube channels that have a row for `key`."""
-    cur.execute("SELECT d.account_id FROM metatube.publication p JOIN metatube.destination d ON d.id = p.destination_id "
+    cur.execute("SELECT d.account_id FROM metatube.publication p "
+                "JOIN metatube.destination d ON d.id = p.destination_id "
                 "WHERE p.platform = %s AND p.subject = %s AND p.series = %s AND p.episode = %s AND p.lang = %s AND "
                 "p.run_id = %s AND p.short_number IS NOT DISTINCT FROM %s AND p.rendition_id IS NULL AND "
                 "p.status <> 'removed' ORDER BY d.account_id",

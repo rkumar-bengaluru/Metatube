@@ -357,7 +357,7 @@ def test_import_of_a_removed_id_is_a_conflict(env, capsys, monkeypatch):
     replaced(env, capsys, monkeypatch)
     write_p(env.src / "metatube.yaml", f"repo: myrepo\nepisodes:\n  ep1: {{run_id: '{R1}', video_id: {OLD}}}\n")
     _, out = run(capsys, "store", "import", str(env.src))
-    held = [i for i in out["items"] if i["table"] == "yt_video"]
+    held = [i for i in out["items"] if i["table"] == "publication"]
     assert held and all(i["action"] == "conflict" for i in held) and OLD in held[0]["detail"]
     with psycopg.connect(env.db_url, autocommit=True) as c:
         assert c.execute("SELECT count(*) FROM metatube.publication").fetchone()[0] == 2

@@ -89,7 +89,8 @@ def videos(db_url):
     with psycopg.connect(db_url, autocommit=True) as c:
         rows = c.execute(
             "SELECT d.account_id, p.episode, p.lang, p.run_id, p.short_number, p.post_id, p.title, p.description, "
-            "p.tags, p.platform_meta FROM metatube.publication p JOIN metatube.destination d ON d.id = p.destination_id "
+            "p.tags, p.platform_meta FROM metatube.publication p "
+            "JOIN metatube.destination d ON d.id = p.destination_id "
             "WHERE p.status <> 'removed'").fetchall()
     return {(ch, ep, lang, run_id, n): (vid, youtube.join(Metadata(title, desc, tags, meta), None))
             for ch, ep, lang, run_id, n, vid, title, desc, tags, meta in rows}
@@ -103,8 +104,8 @@ def test_import_dry_run_writes_nothing(env, capsys):
         actions.setdefault((i["table"], i["key"]), []).append(i["action"])
     assert {a for v in actions.values() for a in v} == {"insert", "unchanged"}
     # the sidecar file inserts the row; metatube.yaml's record of the same id is then unchanged
-    assert actions[("yt_video", f"myrepo/cube-gs/ep1/en/{R1}")] == ["insert", "unchanged"]
-    assert actions[("yt_playlist", "myrepo/cube-gs/-/en#shorts")] == ["insert"]
+    assert actions[("publication", f"myrepo/cube-gs/ep1/en/{R1}")] == ["insert", "unchanged"]
+    assert actions[("collection", "myrepo/cube-gs/-/en#shorts")] == ["insert"]
     assert all(i["channel"] == "UCa" for i in out["items"])
     assert not any(i["detail"].replace("\\", "/").endswith("/shorts/short.yaml") for i in out["items"])
     assert table(env.db_url, "publication") == [] and table(env.db_url, "destination") == []
@@ -434,7 +435,7 @@ def test_import_into_neutral_tables(env, capsys):
             ("youtube", "shorts", "PL2", "Cube Shorts", {"privacy": "public"}, ["S1xxxxxxxxx"])]
     code, out = run(capsys, "store", "import", str(env.src))
     assert code == 0 and {i["action"] for i in out["items"]} == {"unchanged"}, out["items"]
-    assert {i["table"] for i in out["items"]} == {"yt_video", "yt_pin", "yt_playlist"}  # printed names kept
+    assert {i["table"] for i in out["items"]} == {"publication", "pin", "collection"}
     assert run(capsys, "walker-sync", str(env.src)) == (0, {"store": True, "consistent": True, "differences": []})
 
 
@@ -450,9 +451,9 @@ def test_import_pin_or_playlist_that_differs_is_conflict(env, capsys):
     YAML(typ="safe").dump(raw, env.src / "metatube.yaml")
     code, out = run(capsys, "store", "import", str(env.src))
     bad = {(i["table"], i["channel"]): i["detail"] for i in out["items"] if i["action"] == "conflict"}
-    assert code == 1 and set(bad) == {("yt_pin", "UCa"), ("yt_playlist", "UCa"), ("yt_playlist", "UCb")}
-    assert bad[("yt_pin", "UCa")] == f"the store pins {R1}, the file {R2}"
-    assert bad[("yt_playlist", "UCb")] == "playlist PL1 is already recorded for myrepo/cube-gs/en/episodes"
+    assert code == 1 and set(bad) == {("pin", "UCa"), ("collection", "UCa"), ("collection", "UCb")}
+    assert bad[("pin", "UCa")] == f"the store pins {R1}, the file {R2}"
+    assert bad[("collection", "UCb")] == "playlist PL1 is already recorded for myrepo/cube-gs/en/episodes"
 
 
 def test_import_removed_id_is_conflict(env, capsys):

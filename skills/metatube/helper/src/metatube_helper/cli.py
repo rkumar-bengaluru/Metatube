@@ -70,7 +70,8 @@ CLIENT_SECRETS = Path.home() / ".config" / "ytstudio-cli" / "client_secrets.json
 
 
 def _emit(payload: Any, code: int = 0) -> int:
-    held = [w for ctx in {id(c): c for c in _CTX.values() if c is not None}.values() for w in getattr(ctx, "warnings", [])]
+    contexts = {id(c): c for c in _CTX.values() if c is not None}.values()
+    held = [w for ctx in contexts for w in getattr(ctx, "warnings", [])]
     if held and isinstance(payload, dict):  # the store's own warnings (a promotion that failed), once per command
         payload = {**payload, "store_warnings": held}
     sys.stdout.reconfigure(encoding="utf-8")
@@ -1239,7 +1240,8 @@ def _schema_status(found: tuple[int, int] | None, problem) -> dict:
 
 
 def cmd_store_status(a: argparse.Namespace) -> int:
-    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry (or the service principal), channels and destinations."""
+    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry (or the service
+    principal), channels and destinations."""
     from metatube_helper.store.blobs import reachable
     from metatube_helper.store.rows import PgStore, metatube_problem, walker_problem
 

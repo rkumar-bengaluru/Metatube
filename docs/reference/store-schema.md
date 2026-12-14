@@ -65,7 +65,9 @@ also sets `compat`). Read it as `SELECT version, compat FROM metatube.schema_ver
 - MetaTube itself needs `version >=` the number of its migration files and `compat == 2`, and reads `walker` at
   `version >= 1`, `compat == 1`. A compat 1 store is "from before MetaTube 2.0's cutover": `store status` shows
   `usable: false`, `next_step: "run metatube-helper store migrate"` and exits 1. A MetaTube 0.7.1 refuses a compat 2
-  store before it writes, and its `store status` reports that the store refused a read.
+  store before it writes, and its `store status` reports that the store refused a read (`UndefinedTable`, with a
+  network next step): that means "update MetaTube", not a network problem. So update MetaTube to 2.0.0 on every
+  computer first, then run `store migrate` once from one of them.
 - Migrations run under `pg_advisory_lock(hashtext('metatube.migrate'))` (session-level), in **one transaction** for
   every pending file, so two machines migrating at once apply each file once.
 - The cutover's locks: 0003 begins with `LOCK TABLE channel, yt_video, yt_pin, yt_playlist, yt_daily, yt_traffic,
@@ -153,10 +155,10 @@ refuses, with these messages (each starts `metatube: post <post_id> `):
   id>, true)` (MetaTube does so only in `set-video-id --replace-deleted`, after the channel check and the
   platform's answer that the old post is gone): `can be removed only by replace-deleted`.
 
-A draft (no post id) is free, except that an update giving it a status other than `draft` raises `metatube: draft
-<publication id> has no post id, so its status stays draft` (while it still has no post id); on insert the same rule is the constraint
-`publication_draft_iff_no_post`. `publication_no_truncate` (`BEFORE TRUNCATE`) refuses `metatube: publication cannot
-be truncated`.
+A draft (no post id) is free, except that an update giving it a status other than `draft` while it still has no post
+id raises `metatube: draft <publication id> has no post id, so its status stays draft`; on insert the same rule is
+the constraint `publication_draft_iff_no_post`. `publication_no_truncate` (`BEFORE TRUNCATE`) refuses `metatube:
+publication cannot be truncated`.
 
 Replacing a deleted post makes a new publication: in one transaction the old row goes to `removed` (first, which
 frees its key) and a row with the same key and metadata and the new `post_id` is inserted. A removed row keeps its
@@ -231,8 +233,8 @@ removed or unknown post stays. A reader joins `publication` on `(platform, post_
   `(platform, post_id, source)`: views by traffic source over the last fetch's window; each fetch replaces the
   post's rows.
 - `publication_retention(id, platform, post_id, fetched_at, views_at_fetch, points)`: every fetch kept. `points` is
-  the curve, 100 entries `[[elapsed_ratio, audience_watch_ratio, relative_retention], ...]`; `views_at_fetch` (bigint, null) is the
-  sum of the post's `publication_daily.views` when it was fetched; `points` is jsonb, not null.
+  the curve, 100 entries `[[elapsed_ratio, audience_watch_ratio, relative_retention], ...]`; `views_at_fetch`
+  (bigint, null) is the sum of the post's `publication_daily.views` when it was fetched; `points` is jsonb, not null.
 
 ### `metatube.yt_video` (a view, for Walker 1.0.x)
 
@@ -266,11 +268,12 @@ The sidecar is the YAML file MetaTube writes beside a video. It never sits whole
   `tomorrow`, `infinity`) is no time, in `ts_or_null` and in MetaTube's code alike.
 - **Status:** `draft` has no post id; `scheduled` has one and `platform_meta.publish_at` is a time still ahead;
   `live` has one otherwise; `removed` is a post replaced after the platform said it is gone.
-- **Promotion:** a YouTube post's `scheduled` row whose time has passed becomes `live`, in one update at the start of every
-  store-mode command (including `walker-status`). It writes no revision. A promotion that fails is not a failure of
-  the command: the command's output carries a `store_warnings` list naming it.
+- **Promotion:** a YouTube post's `scheduled` row whose time has passed becomes `live`, in one update at the start of
+  every store-mode command (including `walker-status`). It writes no revision. A promotion that fails is not a
+  failure of the command: the command's output carries a `store_warnings` list naming it.
 - **`posted_at`** is the upload time, not the go-live time of a scheduled video: the sidecar's `uploaded_at`, else
-  the platform's own date, as a time by the rule above; otherwise null.
+  the platform's own date, as a time by the rule above; otherwise null. The cutover (0003) takes the 0.7.1 row's
+  `published_at`, else the sidecar's `uploaded_at` when it is a time by that rule; otherwise null.
 - A post deleted by hand on the platform stays `live` until `set-video-id --replace-deleted`.
 
 ## Sidecar files and Walker's prune

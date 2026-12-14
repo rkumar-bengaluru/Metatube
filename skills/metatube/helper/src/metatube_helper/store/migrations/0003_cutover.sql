@@ -4,7 +4,8 @@
 
 -- Writes in flight commit first; new ones wait until this transaction ends, so no write is lost between a copy and
 -- its DROP. Reads still pass. (PgStore.migrate takes this same lock before it counts; here it is then a no-op.)
-LOCK TABLE metatube.channel, metatube.yt_video, metatube.yt_pin, metatube.yt_playlist, metatube.yt_daily, metatube.yt_traffic, metatube.yt_retention IN EXCLUSIVE MODE;
+LOCK TABLE metatube.channel, metatube.yt_video, metatube.yt_pin, metatube.yt_playlist, metatube.yt_daily,
+  metatube.yt_traffic, metatube.yt_retention IN EXCLUSIVE MODE;
 
 -- A post on one destination. The key is unique among rows not removed; a removed row keeps its post id, its
 -- revisions and its analytics. rendition_id is NULL for every upload so far.
@@ -145,7 +146,7 @@ SELECT d.id, 'youtube', v.subject, v.series, v.episode, v.lang, v.run_id, v.shor
        CASE WHEN v.video_id IS NULL THEN 'draft'
             WHEN metatube.ts_or_null(v.sidecar->>'publish_at') > now() THEN 'scheduled'
             ELSE 'live' END,
-       v.published_at,
+       coalesce(v.published_at, metatube.ts_or_null(v.sidecar->>'uploaded_at')),
        CASE WHEN f.title THEN v.sidecar->>'title' END,
        CASE WHEN f.description THEN v.sidecar->>'description' END,
        CASE WHEN f.tags THEN ARRAY(SELECT t.value FROM jsonb_array_elements_text(v.sidecar->'tags')
