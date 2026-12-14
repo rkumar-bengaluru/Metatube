@@ -132,8 +132,7 @@ def _port_open(port: int) -> bool:
         return False
 
 
-@pytest.fixture
-def pg_url():
+def _fresh_database():
     """A fresh database on 127.0.0.1:55432, dropped afterwards; skips when Postgres is not up."""
     if not _port_open(PG_PORT):
         pytest.skip(f"no Postgres on 127.0.0.1:{PG_PORT} (Walker's walker-store compose stack)")
@@ -147,6 +146,18 @@ def pg_url():
     finally:
         with psycopg.connect(PG_ADMIN, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@pytest.fixture
+def pg_url():
+    """A fresh database on 127.0.0.1:55432, dropped afterwards; skips when Postgres is not up."""
+    yield from _fresh_database()
+
+
+@pytest.fixture
+def pg_url_2():
+    """A second fresh database, beside `pg_url`, for a test that compares two stores."""
+    yield from _fresh_database()
 
 
 @pytest.fixture

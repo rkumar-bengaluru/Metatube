@@ -62,6 +62,7 @@ from metatube_helper.ytstudio import (
     playlist_items,
     run_ytstudio,
     update_argv,
+    update_fields,
     video_exists,
 )
 
@@ -69,6 +70,10 @@ CLIENT_SECRETS = Path.home() / ".config" / "ytstudio-cli" / "client_secrets.json
 
 
 def _emit(payload: Any, code: int = 0) -> int:
+    contexts = {id(c): c for c in _CTX.values() if c is not None}.values()
+    held = [w for ctx in contexts for w in getattr(ctx, "warnings", [])]
+    if held and isinstance(payload, dict):  # the store's own warnings (a promotion that failed), once per command
+        payload = {**payload, "store_warnings": held}
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(to_jsonable(payload), ensure_ascii=False, indent=2))
     return code
@@ -375,9 +380,16 @@ def _update_store(a: argparse.Namespace, key, ctx) -> int:
     except ValueError as exc:
         return _error(str(exc))
     r = run_ytstudio(args, _profile())
-    return _emit({"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
-                  "studio_url": f"https://studio.youtube.com/video/{video_id}/edit", "channel": channel},
-                 r.returncode)
+    payload = {"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
+               "studio_url": f"https://studio.youtube.com/video/{video_id}/edit", "channel": channel}
+    if a.execute and r.returncode == 0:  # YouTube has the change: its `applied` revision
+        from metatube_helper.store.source import record_applied
+
+        try:
+            record_applied(ctx, key, channel, update_fields(data))
+        except StoreError as exc:
+            payload["warnings"] = [f"YouTube has the update; recording it in the store failed: {exc}"]
+    return _emit(payload, r.returncode)
 
 
 def cmd_update(a: argparse.Namespace) -> int:
@@ -409,6 +421,7 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
     from types import SimpleNamespace
 
     from metatube_helper.channel import ChannelMismatch
+    from metatube_helper.platforms import youtube
     from metatube_helper.store import source
 
     profile = _profile()
@@ -430,7 +443,7 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
             return _error(f"{target_yaml} cannot be read ({type(exc).__name__}); run write-sidecar")
         if here.get("video_id"):
             return _error(f"{target_yaml} holds a video_id the store's row lacks; run store import first")
-        if source.sidecar_json(here) != sidecar:
+        if not youtube.same_metadata(source.sidecar_json(here), sidecar):
             return _error(f"{target_yaml}: the file differs from its row; run write-sidecar or walker-sync")
     warnings = ["--max does not apply in store mode: one run folder is one upload"] if a.max is not None else []
     if not a.execute and not video.is_file() and stored is not None:  # a dry run downloads nothing
@@ -1025,13 +1038,14 @@ def cmd_store_migrate(a: argparse.Namespace) -> int:
     try:
         store = PgStore(_store_settings().db_url)
         try:
-            applied = store.migrate()
-            version = store.schema("metatube")[0]
+            result = store.preview() if a.dry_run else store.migrate()
+            found = store.schema("metatube")
+            version = found[0] if found else None
         finally:
             store.close()
     except StoreError as exc:
         return _error(str(exc))
-    return _emit({"applied": applied, "version": version})
+    return _emit({**result, "version": version})
 
 
 def _metatube_store():
@@ -1226,7 +1240,8 @@ def _schema_status(found: tuple[int, int] | None, problem) -> dict:
 
 
 def cmd_store_status(a: argparse.Namespace) -> int:
-    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry (or the service principal), channels."""
+    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry (or the service
+    principal), channels and destinations."""
     from metatube_helper.store.blobs import reachable
     from metatube_helper.store.rows import PgStore, metatube_problem, walker_problem
 
@@ -1239,12 +1254,14 @@ def cmd_store_status(a: argparse.Namespace) -> int:
     try:
         payload["metatube"] = _schema_status(store.schema("metatube"), metatube_problem)
         payload["walker"] = _schema_status(store.schema("walker"), walker_problem)
-        payload["channels"] = ([{"channel_id": k, "title": v} for k, v in store.channels().items()]
-                               if payload["metatube"]["version"] is not None else [])
+        usable = payload["metatube"]["usable"]  # destination exists only from 0002, so a compat 1 store lists none
+        payload["channels"] = [{"channel_id": k, "title": v} for k, v in store.channels().items()] if usable else []
+        payload["destinations"] = ([{"platform": p, "account_id": a, "title": t} for p, a, t in store.destinations()]
+                                    if usable else [])
     except StoreError as exc:
         down = {"version": None, "compat": None, "usable": False, "reason": str(exc),
                 "next_step": "check WALKER_STORE_URL, the network and the server's firewall"}
-        payload.update(metatube=down, walker=dict(down), channels=[])
+        payload.update(metatube=down, walker=dict(down), channels=[], destinations=[])
     finally:
         store.close()
     ok, reason = reachable(s)
@@ -1330,7 +1347,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--repo", default=None); c.set_defaults(fn=cmd_analytics_report)
     s = sub.add_parser("store", help="the shared store (Walker's Postgres + Azure Blob)")
     st = s.add_subparsers(dest="action", required=True)
-    leaf(st, "migrate", help="create or update the metatube schema").set_defaults(fn=cmd_store_migrate)
+    c = leaf(st, "migrate", help="create or update the metatube schema")
+    c.add_argument("--dry-run", action="store_true", help="say what would change; take no lock, run no file")
+    c.set_defaults(fn=cmd_store_migrate)
     leaf(st, "status", help="the store's schemas, container and channels").set_defaults(fn=cmd_store_status)
     c = leaf(st, "import", help="a Walker source's metatube.yaml and sidecar files into the store (dry run)")
     c.add_argument("source"); c.add_argument("--execute", action="store_true")

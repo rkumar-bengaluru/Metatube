@@ -1,6 +1,6 @@
 # The `metatube` schema: MetaTube's contract for the shared store
 
-Version: schema version 1, compat 1 (MetaTube 0.7.0). Design: Walker's
+Version: schema version 3, compat 2 (MetaTube 2.0.0). Design: Walker's
 `docs/design/specs/2026-12-11-shared-store-design.md` (section 5).
 
 The shared store is Walker's Postgres database and Azure Blob container. MetaTube writes the Postgres schema
@@ -35,173 +35,260 @@ secret is replaced by `<hidden>` in any message; a failed sign-in says the servi
 ## Who writes what
 
 - Only `metatube-helper` writes the `metatube` schema (`store migrate` creates it).
-- Walker reads `metatube.yt_video(subject, series, episode, lang, run_id, video_id)` (whether a run has a
-  `video_id`), only when the table exists. That table's name and those columns keep their names and meanings in
-  every migration.
+- Walker 2.x reads `metatube.publication(subject, series, episode, lang, run_id, rendition_id, status)`, rows of any
+  platform: a run is published when a row with its natural key has `status` `scheduled` or `live`. It finds
+  `publication` with `to_regclass('metatube.publication')`. These names and meanings hold for as long as `compat` is 2.
+- Walker 1.0.x reads `metatube.yt_video(subject, series, episode, lang, run_id, video_id)`. Since 0003 that name is
+  a read-only view over `publication` (below), kept only for it; it is dropped at the next `compat` move.
 - Walker Studio reads every table.
 - No foreign key crosses schemas: a run is named by Walker's natural key, never by `walker.run.id`.
 
 ## The version rule
 
 `metatube.schema_version(version integer, compat integer, applied_at timestamptz)` holds one row. Migration 0001
-inserts `(1, 1, now())`; each later migration sets `version` to its own number and `applied_at` to its time. Read it
-as `SELECT version, compat FROM metatube.schema_version ORDER BY version DESC LIMIT 1`.
+inserts `(1, 1, now())`; each later migration sets `version` to its own number and `applied_at` to its time (0003
+also sets `compat`). Read it as `SELECT version, compat FROM metatube.schema_version ORDER BY version DESC LIMIT 1`.
 
 - `version` counts MetaTube's migrations. A migration that only adds (a table, a nullable column, a value of a
   documented set) moves `version` and leaves `compat`.
 - `compat` moves only with a migration that breaks readers: dropping or renaming a table or column, or changing
-  what a value means. Within MetaTube 0.x and 1.x `compat` stays 1.
-- A reader declares the least `version` it needs (everything on this page is version 1) and the `compat` it was
-  written for. It refuses when the schema is missing, older than it needs, or of another `compat`, and names the
-  command to run (`metatube-helper store migrate`, or "update"). A newer schema of the same `compat` is fine: there
-  is no upper bound.
-- MetaTube itself needs `version >=` the number of its migration files and `compat == 1`, and reads `walker` at
-  `version >= 1`, `compat == 1`.
-- Migrations run under `pg_advisory_lock(hashtext('metatube.migrate'))` (session-level); each file runs in one
-  transaction, so two machines migrating at once apply each file once.
+  what a value means. It was 1 through MetaTube 0.x and is **2 since 2.0.0**.
+- **0002** creates the neutral schema empty, beside `yt_*`, at `(2, 1)`: nothing is moved or dropped and a MetaTube
+  0.7.1 keeps working. **0003**, the cutover, moves every row, drops the old tables and sets `(3, 2)`. Pending files
+  run in one transaction, so a released MetaTube never leaves a store at `(2, 1)`.
+- A reader tells a store before the cutover by `to_regclass('metatube.publication')`: only 0003 creates that table.
+  A store at `(2, 1)` therefore reads as a store before the cutover, whatever its `version` says.
+- A reader declares the least `version` it needs and the `compat` it was written for. It refuses when the schema is
+  missing, older than it needs, or of another `compat`, and names the command to run (`metatube-helper store
+  migrate`, or "update"). A newer schema of the same `compat` is fine: there is no upper bound. Everything on this
+  page is version 3, compat 2.
+- MetaTube itself needs `version >=` the number of its migration files and `compat == 2`, and reads `walker` at
+  `version >= 1`, `compat == 1`. A compat 1 store is "from before MetaTube 2.0's cutover": `store status` shows
+  `usable: false`, `next_step: "run metatube-helper store migrate"` and exits 1. A MetaTube 0.7.1 refuses a compat 2
+  store before it writes, and its `store status` reports that the store refused a read (`UndefinedTable`, with a
+  network next step): that means "update MetaTube", not a network problem. So update MetaTube to 2.0.0 on every
+  computer first, then run `store migrate` once from one of them.
+- Migrations run under `pg_advisory_lock(hashtext('metatube.migrate'))` (session-level), in **one transaction** for
+  every pending file, so two machines migrating at once apply each file once.
+- The cutover's locks: 0003 begins with `LOCK TABLE channel, yt_video, yt_pin, yt_playlist, yt_daily, yt_traffic,
+  yt_retention IN EXCLUSIVE MODE`. It waits for writes in flight to commit, then blocks other writes until the
+  transaction ends; reads still pass, until the `DROP`s take ACCESS EXCLUSIVE. `migrate` sets `lock_timeout` (30 s by
+  default) with `SET LOCAL`, and it applies **to each lock request**, not the whole migration. A lock not granted in
+  time (55P03), or a deadlock with another writer (40P01), fails the migration with "another MetaTube is writing to
+  the store; try again", and the store is left as it was.
+- `store migrate --dry-run` runs no migration file and takes no lock: it reads in one read-only snapshot and reports
+  what each row will become.
+- A count check inside 0003 compares the rows moved with the rows read (destinations, publications, `cutover`
+  revisions, pins, collections, each analytics table); a difference raises `metatube cutover: <table> has <n> rows,
+  expected <m>` and nothing is kept.
 
-Postgres 15 or later is needed (`yt_video`'s unique key is `UNIQUE NULLS NOT DISTINCT`); Walker's compose stack and
+Postgres 15 or later is needed (`publication`'s unique key is `NULLS NOT DISTINCT`); Walker's compose stack and
 Azure run 16.
 
 ## Identity
 
-A video is named by Walker's natural key `(subject, series, episode, lang, run_id)` (Walker's `store-schema.md`),
-plus the YouTube channel it is on and, for a Short, its number.
+A post is named by its destination (a platform and an account), Walker's natural key `(subject, series, episode,
+lang, run_id)` (Walker's `store-schema.md`), the Short's number, and a rendition: `(destination_id, subject, series,
+episode, lang, run_id, short_number, rendition_id)`, unique among rows not `removed`, nulls not distinct.
 
 - `''`, never null, in `subject`, `series`, `episode`, `lang` and `run_id`, so the unique keys hold.
 - A single walker (outside a series) is `series = ''` and `episode = ''`.
-- `run_id = ''` means "run unknown": an episode imported with a `video_id` whose run is no longer on any machine.
-  It may be filled in once. A row with `run_id = ''` never matches Walker's `published()` (Walker asks for a real
-  run id).
-- `channel_id` is the YouTube channel id (`UC...`). One render may have rows on several channels.
+- `run_id = ''` means "run unknown": an episode imported with a `post_id` whose run is no longer on any machine. It
+  may be filled in once. A row with `run_id = ''` never matches Walker's `published()` (Walker asks for a real run
+  id).
+- `rendition_id` is Walker's rendition id (`walker.store.collect.rendition_id(descriptor)`, 64 lowercase hex
+  characters). Null is the default rendition, which is every row the cutover migrated and every upload so far.
+- A `post_id` is unique per platform (`UNIQUE (platform, post_id)`), including among removed rows.
+- One render may have rows on several destinations.
 
 ## Tables
 
-### `metatube.channel`
+### `metatube.destination`
+
+An account on a platform. MetaTube's CLI and `metatube.yaml` still call a YouTube destination a channel.
 
 | Column | Type | Meaning |
 |---|---|---|
-| `channel_id` | text, primary key | The YouTube channel id (`UC...`). |
-| `title` | text, not null | The channel's title as YouTube last gave it. |
-| `added_at` | timestamptz, not null | When the channel was first registered. |
+| `id` | bigint, identity, primary key | MetaTube's own; another schema never stores it. |
+| `platform` | text, not null | `youtube`, `linkedin`, `x`, `instagram` or `facebook` (only `youtube` is written so far). |
+| `account_id` | text, not null | The platform's id of the account (a YouTube channel id, `UC...`). |
+| `title` | text, not null | The account's title as the platform last gave it. |
+| `added_at` | timestamptz, not null | When the account was first registered. |
 
-A channel is registered from a ytstudio profile logged in to it (`metatube-helper channel register`).
+**Unique** on `(platform, account_id)` and on `(id, platform)`. A destination is registered from a ytstudio profile
+logged in to it (`metatube-helper channel register`).
 
-### `metatube.yt_video`
+### `metatube.publication`
 
-One row per video MetaTube keeps metadata for: an episode's cut, or one of its Shorts.
+One row per post MetaTube keeps metadata for: an episode's cut or one of its Shorts, on one destination.
 
 | Column | Type | Meaning |
 |---|---|---|
-| `id` | bigint, primary key | MetaTube's own; another schema never stores it. |
-| `channel_id` | text, not null, references `channel` | The channel the video is (or will be) on. |
-| `video_id` | text, null, **unique** | The YouTube video id once uploaded or matched; null for a draft. |
-| `subject` | text, not null | Walker's subject (the repo's folder name). |
-| `series` | text, not null, default `''` | The series' name; `''` for a single walker. |
-| `episode` | text, not null, default `''` | The episode's folder name; `''` for a single walker. |
-| `lang` | text, not null | The cut's language: `en`, `hi`, `zh`. |
-| `run_id` | text, not null | Walker's render id (`YYYYMMDD-HHMMSS`); `''` when unknown. |
+| `id` | bigint, identity, primary key | MetaTube's own. |
+| `destination_id`, `platform` | bigint, text, not null | The destination; `(destination_id, platform)` references `destination (id, platform)`, so `platform` is the destination's. |
+| `subject`, `series`, `episode`, `lang`, `run_id` | text, not null | The key above (`series` and `episode` default `''`). |
 | `short_number` | integer, null | The Short's number (1, 2, ...); null for the episode's cut. |
-| `sidecar` | jsonb, not null | The sidecar: the YAML file MetaTube writes beside the video, as JSON. |
-| `sidecar_updated_at` | timestamptz, not null | When `sidecar` was last written. |
-| `published_at` | timestamptz, null | When the video went up on YouTube (the sidecar's `uploaded_at`, else YouTube's own date); null until known. |
-| `first_seen_at` | timestamptz, not null | When the row was made. |
+| `rendition_id` | text, null | See Identity. |
+| `post_id` | text, null | The platform's id once uploaded or matched; null for a draft. |
+| `url` | text, null | The post's address (`https://www.youtube.com/watch?v=<post_id>`). |
+| `status` | text, not null | `draft`, `scheduled`, `live` or `removed` (below). |
+| `posted_at` | timestamptz, null | When the post was uploaded (below); null until known. |
+| `title`, `description` | text, null | The sidecar's, when it had them as strings. |
+| `tags` | text[], null | The sidecar's tags, when it had a list of strings. |
+| `platform_meta` | jsonb, not null, default `{}` | Every other sidecar key (below). |
+| `metadata_updated_at` | timestamptz, not null | When the metadata was last written. |
+| `created_at` | timestamptz, not null | When the row was made. |
 
-**Unique** on `(channel_id, subject, series, episode, lang, run_id, short_number)`, nulls not distinct (one row
-for an episode's cut per channel and run).
+Constraints: `publication_draft_iff_no_post` (`(post_id IS NULL) = (status = 'draft')`); the unique index
+`publication_key` (the key, among `status <> 'removed'`); `UNIQUE (platform, post_id)`. Indexes `publication_run`
+(`subject, series, episode, lang, run_id`) and `publication_scheduled` (partial, `status = 'scheduled'`).
 
-The guard trigger `metatube.yt_video_guard()` (`BEFORE UPDATE OR DELETE`) refuses, on a row whose `video_id` is
-not null:
+**The guard** (`metatube.publication_guard()`, `BEFORE UPDATE OR DELETE`). On a row whose `post_id` is not null it
+refuses, with these messages (each starts `metatube: post <post_id> `):
 
-- deleting the row;
-- changing or removing `video_id`, except to a new, non-null id inside a transaction that ran
-  `SELECT set_config('metatube.replace_video_id', <old id>, true)` (MetaTube does so only in
-  `set-video-id --replace-deleted`, after the channel check and YouTube's answer that the old video is gone);
-- changing `channel_id`, `subject`, `series`, `episode`, `lang` or `short_number`;
-- changing `run_id`, unless it was `''` (run unknown), which may be filled in once.
+- deleting it: `cannot be deleted`;
+- any change to a row that is `removed`: `was removed and cannot change`;
+- changing `post_id`: `cannot be changed or removed`;
+- changing `destination_id`, `platform`, `subject`, `series`, `episode`, `lang`, `short_number` or `rendition_id`, or
+  `run_id` unless it was `''` (which may be filled in once): `cannot be moved to another destination, key or run`;
+- setting `status` to `removed`, unless the transaction ran `SELECT set_config('metatube.remove_post_id', <post
+  id>, true)` (MetaTube does so only in `set-video-id --replace-deleted`, after the channel check and the
+  platform's answer that the old post is gone): `can be removed only by replace-deleted`.
 
-A row without a `video_id` (a draft) is not guarded. A second trigger, `metatube.yt_video_no_truncate()`
-(`BEFORE TRUNCATE`, for each statement), refuses truncating `yt_video` at all.
+A draft (no post id) is free, except that an update giving it a status other than `draft` while it still has no post
+id raises `metatube: draft <publication id> has no post id, so its status stays draft`; on insert the same rule is
+the constraint `publication_draft_iff_no_post`. `publication_no_truncate` (`BEFORE TRUNCATE`) refuses `metatube:
+publication cannot be truncated`.
 
-### `metatube.yt_pin`
+Replacing a deleted post makes a new publication: in one transaction the old row goes to `removed` (first, which
+frees its key) and a row with the same key and metadata and the new `post_id` is inserted. A removed row keeps its
+post id, its revisions and its analytics.
 
-The run MetaTube publishes for an episode and language on a channel, when it is not simply the latest.
+### `metatube.publication_revision`
+
+The record of a post's metadata; append-only (a trigger refuses update, delete and truncate: `metatube: publication
+revisions cannot be changed, deleted or truncated`).
 
 | Column | Type | Meaning |
 |---|---|---|
-| `channel_id` | text, not null, references `channel` | |
+| `id` | bigint, identity, primary key | |
+| `publication_id` | bigint, not null, references `publication` | |
+| `kind` | text, not null | `cutover`, `posted`, `edited` or `applied` (below). |
+| `post_id` | text, not null | The post's id. |
+| `title`, `description`, `tags`, `platform_meta` | as on `publication` | The values after the change. |
+| `changed` | text[], not null | The columns concerned, among `title`, `description`, `tags` and `platform_meta` (one entry for any key of it), in that order; `{}` for a baseline. |
+| `at` | timestamptz, not null | When. |
+| `by` | text, not null | The writer: `metatube-helper <version> on <host>` (set in `metatube.by` by every write transaction), else the session's user; `metatube 0003 cutover` for `cutover`. |
+
+- `cutover`: one per migrated row that has a post id, `at` its last write, `changed` empty.
+- `posted`: a row gets a post id (an insert with one, or an update from null); `changed` empty. A statement that also
+  changes metadata writes only this revision.
+- `edited`: a row that had a post id has its `title`, `description`, `tags` or `platform_meta` changed
+  (`publication_revise`, `AFTER INSERT OR UPDATE`). A change of `status`, `posted_at`, `url` or
+  `metadata_updated_at` alone writes none.
+- `applied`: written by `update --execute` when ytstudio exits 0: the values sent, `changed` the columns sent
+  (`title`, and `description` and `tags` when sent). It dates when the platform got the change.
+- Thumbnails are not revisioned.
+
+### `metatube.pin`
+
+The run MetaTube publishes for an episode and language on a destination, when it is not simply the latest.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `destination_id` | bigint, not null, references `destination` | |
 | `subject`, `series`, `episode`, `lang` | text, not null (`series`, `episode` default `''`) | The owner and language. |
 | `pin_run` | text, null | The pinned run id; null for "the latest". |
-| `blank_caption` | boolean, not null, default false | A one-cue blank caption track was added to hide YouTube's auto-captions. |
+| `blank_caption` | boolean, not null, default false | A one-cue blank caption track was added to hide auto-captions. |
 
-**Primary key** `(channel_id, subject, series, episode, lang)`.
+**Primary key** `(destination_id, subject, series, episode, lang)`.
 
-### `metatube.yt_playlist`
+### `metatube.collection`
 
-A series' playlist on a channel, per language: its episodes', or its Shorts'.
+A series' collection (a YouTube playlist) on a destination, per language: its episodes', or its Shorts'.
 
 | Column | Type | Meaning |
 |---|---|---|
-| `channel_id` | text, not null, references `channel` | |
+| `id` | bigint, identity, primary key | |
+| `destination_id`, `platform` | bigint, text, not null | As on `publication`. |
 | `subject`, `series`, `lang` | text, not null | The series and language. |
 | `kind` | text, not null | `episodes` or `shorts`. |
-| `playlist_id` | text, null, **unique** | YouTube's playlist id once created or adopted. |
-| `title`, `description`, `privacy` | text, not null | The playlist's text and privacy as drafted. |
-| `added` | jsonb, not null, default `[]` | The video ids MetaTube added (or found) in it, in order. |
+| `platform_id` | text, null | The platform's id once created or adopted (YouTube's playlist id); null while planned. |
+| `title`, `description` | text, not null | As drafted. |
+| `platform_meta` | jsonb, not null, default `{}` | For YouTube, `{"privacy": ...}`. |
+| `added` | jsonb, not null, default `[]` | The post ids MetaTube added (or found) in it, in order; they may include ids no publication holds. |
 
-**Primary key** `(channel_id, subject, series, lang, kind)`.
+**Unique** on `(destination_id, subject, series, lang, kind)` and on `(platform, platform_id)` (nulls ignored).
 
-### `metatube.yt_daily`
+### `metatube.publication_daily`, `publication_traffic`, `publication_retention`
 
-YouTube Analytics per video and day, as last fetched.
+The platform's analytics about one post, keyed by `(platform, post_id)` with **no foreign key**: every row of a
+removed or unknown post stays. A reader joins `publication` on `(platform, post_id)`.
 
-| Column | Type | Meaning |
-|---|---|---|
-| `video_id` | text, not null | |
-| `day` | date, not null | |
-| `views`, `engaged_views` | bigint, null | Views, and engaged views. |
-| `minutes` | double precision, null | Minutes watched. |
-| `avd_s` | double precision, null | Average view duration, in seconds. |
-| `avp` | double precision, null | Average percentage viewed. |
-| `likes`, `shares`, `comments`, `subs_gained` | bigint, null | |
-| `fetched_at` | timestamptz, not null | When the row was fetched. |
+- `publication_daily(platform, post_id, day, views, engaged_views, minutes, avd_s, avp, likes, shares, comments,
+  subs_gained, fetched_at)`, **primary key** `(platform, post_id, day)`: a later fetch replaces the day. `views` and
+  `engaged_views`, `likes`, `shares`, `comments`, `subs_gained` are bigint (null allowed), `minutes` (minutes
+  watched), `avd_s` (average view duration in seconds) and `avp` (average percentage viewed) double precision.
+- `publication_traffic(platform, post_id, source, views, start_day, end_day, fetched_at)`, **primary key**
+  `(platform, post_id, source)`: views by traffic source over the last fetch's window; each fetch replaces the
+  post's rows.
+- `publication_retention(id, platform, post_id, fetched_at, views_at_fetch, points)`: every fetch kept. `points` is
+  the curve, 100 entries `[[elapsed_ratio, audience_watch_ratio, relative_retention], ...]`; `views_at_fetch`
+  (bigint, null) is the sum of the post's `publication_daily.views` when it was fetched; `points` is jsonb, not null.
 
-**Primary key** `(video_id, day)`: a later fetch replaces the day.
+### `metatube.yt_video` (a view, for Walker 1.0.x)
 
-### `metatube.yt_traffic`
+`SELECT DISTINCT subject, series, episode, lang, run_id, post_id AS video_id FROM metatube.publication WHERE platform
+= 'youtube' AND status IN ('scheduled', 'live')`. Read-only (`DISTINCT`); it holds nothing. `channel`, `yt_pin`,
+`yt_playlist`, `yt_daily`, `yt_traffic` and `yt_retention` no longer exist after 0003.
 
-Views by traffic source per video, over the last fetch's window (each fetch replaces the video's rows).
+### `metatube.ts_or_null(text)`
 
-| Column | Type | Meaning |
-|---|---|---|
-| `video_id` | text, not null | |
-| `source` | text, not null | YouTube's traffic source type. |
-| `views` | bigint, not null | |
-| `start_day`, `end_day` | date, not null | The window the views were counted over. |
-| `fetched_at` | timestamptz, not null | |
+A helper: returns a timestamptz only for text that matches the time rule below, else null.
 
-**Primary key** `(video_id, source)`.
+## The sidecar and its join rule
 
-### `metatube.yt_retention`
+The sidecar is the YAML file MetaTube writes beside a video. It never sits whole in a row:
 
-The audience retention curve of a video, every fetch kept.
+- `title` and `description` go to their columns when they are strings, `tags` when it is a list of strings. A key of
+  another type stays in `platform_meta` under its own key, so a malformed imported sidecar still round-trips. Null in
+  a column means the sidecar had no such key.
+- `video_id` is dropped: `post_id` is the truth.
+- Every other key stays in `platform_meta` as the sidecar's JSON wrote it: `privacy`, `publish_at`, `category_id`,
+  `default_language`, `default_audio_language`, `made_for_kids`, `uploaded_at` (as ytstudio wrote it, its UTC offset
+  kept).
+- **Joining back:** `platform_meta`, plus each non-null column, plus `video_id: post_id` when there is a post.
+- Comparisons of sidecars leave `video_id` out of both, and compare the ids on their own (a draft's file may say
+  `video_id: null`).
 
-| Column | Type | Meaning |
-|---|---|---|
-| `id` | bigint, primary key | |
-| `video_id` | text, not null | |
-| `fetched_at` | timestamptz, not null | |
-| `views_at_fetch` | bigint, null | The sum of `yt_daily.views` stored for the video when the curve was fetched. |
-| `points` | jsonb, not null | The curve, 100 entries: `[[elapsed_ratio, audience_watch_ratio, relative_retention], ...]`. |
+## Status and times
+
+- **A time counts** only when it matches `\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})`
+  (ASCII digits) with `fullmatch`: an explicit offset is required. Anything else (a naive time, a bare date,
+  `tomorrow`, `infinity`) is no time, in `ts_or_null` and in MetaTube's code alike.
+- **Status:** `draft` has no post id; `scheduled` has one and `platform_meta.publish_at` is a time still ahead;
+  `live` has one otherwise; `removed` is a post replaced after the platform said it is gone.
+- **Promotion:** a YouTube post's `scheduled` row whose time has passed becomes `live`, in one update at the start of
+  every store-mode command (including `walker-status`). It writes no revision. A promotion that fails is not a
+  failure of the command: the command's output carries a `store_warnings` list naming it.
+- **`posted_at`** is the upload time, not the go-live time of a scheduled video: the sidecar's `uploaded_at`, else
+  the platform's own date, as a time by the rule above; otherwise null. The cutover (0003) takes the 0.7.1 row's
+  `published_at`, else the sidecar's `uploaded_at` when it is a time by that rule; otherwise null.
+- A post deleted by hand on the platform stays `live` until `set-video-id --replace-deleted`.
 
 ## Sidecar files and Walker's prune
 
-The sidecar file `<stem>.yaml` beside a run's video or Short mirrors one channel's row. Walker may rely on this rule
-to prune a run folder that holds sidecar files: a sidecar file `<stem>.yaml` beside a run's video or Short is held in
-the store when `yt_video` has a row for that run and Short (any channel) whose `video_id` equals the file's and
-whose `sidecar` equals the file as MetaTube stores it: `sidecar_json(load_sidecar(file)) == yt_video.sidecar`. That
-is the file read as YAML with each date or timestamp written as ISO 8601 text, its UTC offset kept as written
-(`2026-12-11T10:00:00Z` stays `2026-12-11T10:00:00+00:00`, a bare date stays `2026-12-11`), and compared as JSON.
+The sidecar file `<stem>.yaml` beside a run's video or Short mirrors one destination's row. Walker may rely on this
+rule to prune a run folder that holds sidecar files: a sidecar file beside a run's video or Short is held in the
+store when:
+
+- a `publication` row of that run and Short (any destination, `platform = 'youtube'`, `status <> 'removed'`) has a
+  `post_id` equal to the file's `video_id`;
+- and the joined sidecar equals `sidecar_json(load_sidecar(file))`, with `video_id` left out of both.
+
+`sidecar_json(load_sidecar(file))` is the file read as YAML with each date or timestamp written as ISO 8601 text, its
+UTC offset kept as written (`2026-12-11T10:00:00Z` stays `2026-12-11T10:00:00+00:00`, a bare date stays
+`2026-12-11`), and compared as JSON.
 
 ## `metatube.yaml` in store mode
 
@@ -212,8 +299,10 @@ does not need it. The rules a reader of the file may rely on:
   through MetaTube, not by hand.` MetaTube replaces a `metatube.yaml` without that line only through `store import
   --execute`: before a source is imported, no store-mode command rewrites it (each reports `export_error`).
 - `store import` is all or nothing: one conflict (a record that differs from the store, a video id held elsewhere,
-  or a sidecar file that fails MetaTube's lint) and nothing is inserted or exported. A sidecar that fails lint
-  blocks the import until it is fixed.
+  a pin or playlist recorded between the plan and the apply ("recorded meanwhile"), or a sidecar file that fails
+  MetaTube's lint) and nothing is inserted or exported. It inserts pins and playlists only; it never overwrites one.
+  A sidecar that fails
+  lint blocks the import until it is fixed.
 - Its top-level `channel:` is the channel of the first import (the file's `channel:`, else the `--channel` given,
   else MetaTube's configured `channel_id`), and every later export keeps it. That channel's records sit at the top
   in 0.6.1's shape (English, other languages under `languages.<lang>`); every other channel's under

@@ -8,6 +8,7 @@ import pytest
 
 from metatube_helper import cli, ytstudio
 from metatube_helper.config import Config, save_config
+from metatube_helper.platforms import Metadata, youtube
 from metatube_helper.sidecars import load_sidecar
 from metatube_helper.store import source as store_source
 from metatube_helper.store.settings import StoreError
@@ -81,9 +82,23 @@ def stored(env, video=b"the cut"):
 
 
 def row_of(env, channel="UCa"):
+    """(post id, the sidecar joined back, posted_at) of the channel's ep1 cut not removed; None when there is none."""
     with psycopg.connect(env.db_url, autocommit=True) as c:
-        return c.execute("SELECT video_id, sidecar, published_at FROM metatube.yt_video WHERE channel_id = %s "
-                         "AND episode = 'ep1' AND short_number IS NULL", (channel,)).fetchone()
+        got = c.execute("SELECT p.post_id, p.title, p.description, p.tags, p.platform_meta, p.posted_at "
+                        "FROM metatube.publication p JOIN metatube.destination d ON d.id = p.destination_id "
+                        "WHERE d.account_id = %s AND p.episode = 'ep1' AND p.short_number IS NULL "
+                        "AND p.status <> 'removed'", (channel,)).fetchone()
+    if got is None:
+        return None
+    post, title, description, tags, meta, posted = got
+    return post, youtube.join(Metadata(title, description, tags, meta), post), posted
+
+
+def revisions(env):
+    """(kind, post_id, title, description, tags, changed) of every revision, in id order."""
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        return c.execute("SELECT kind, post_id, title, description, tags, changed FROM metatube.publication_revision "
+                         "ORDER BY id").fetchall()
 
 
 def test_update_refuses_row_of_other_channel(env, capsys, yt):
@@ -230,7 +245,7 @@ def test_upload_row_taken_meanwhile_is_skipped(env, capsys, monkeypatch):
     def stage_then_race(*a, **k):
         out = real(*a, **k)
         with psycopg.connect(env.db_url, autocommit=True) as c:
-            c.execute("UPDATE metatube.yt_video SET video_id = 'otherPROC01'")
+            c.execute("UPDATE metatube.publication SET post_id = 'otherPROC01', status = 'live'")
         return out
 
     monkeypatch.setattr(store_source, "stage_upload", stage_then_race)
@@ -335,3 +350,56 @@ def test_holds_lock_follows_try_lock(env):
         assert store.holds_lock("zz") is False
     finally:
         store.close()
+
+
+def test_upload_sets_post_and_posted_revision(env, capsys):
+    stored(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar=SIDE)
+    code, out = run(capsys, "upload", str(env.run_dir), "--execute")
+    assert code == 0 and out["video_id"] == "NEWIDxxxxxx"
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        status, url, posted = c.execute("SELECT status, url, posted_at FROM metatube.publication").fetchone()
+    assert (status, url) == ("live", "https://www.youtube.com/watch?v=NEWIDxxxxxx")
+    assert posted.isoformat() == "2026-12-11T10:00:00+00:00"
+    assert revisions(env) == [("posted", "NEWIDxxxxxx", "New title", None, None, [])]
+
+
+def test_update_execute_writes_applied_revision(env, capsys):
+    side = {"title": "New title", "description": "About it.", "tags": ["a", "b"], "category_id": "28"}
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar=side)
+    baseline = revisions(env)
+    assert run(capsys, "update", str(env.target))[0] == 0  # a dry run records nothing
+    env.studio.returncode = 1
+    assert run(capsys, "update", str(env.target), "--execute")[0] == 1  # nor does a failed update
+    assert revisions(env) == baseline
+    env.studio.returncode = 0
+    assert run(capsys, "update", str(env.target), "--execute")[0] == 0
+    assert env.studio.calls[-1] == ["videos", "update", "--title", "New title", "--description",
+                                                  "About it.", "--tags", "a,b", "--execute", "--", "abcDEF12345"]
+    assert revisions(env) == baseline + [("applied", "abcDEF12345", "New title", "About it.", ["a", "b"],
+                                          ["title", "description", "tags"])]
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        meta, by = c.execute("SELECT platform_meta, by FROM metatube.publication_revision WHERE kind = 'applied'"
+                             ).fetchone()
+    assert meta == {"category_id": "28"} and by.startswith("metatube-helper ")
+
+
+def test_update_execute_records_only_what_it_sent(env, capsys):
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar=SIDE)
+    assert run(capsys, "update", str(env.target), "--execute")[0] == 0
+    assert revisions(env)[-1] == ("applied", "abcDEF12345", "New title", None, None, ["title"])
+
+
+def test_update_execute_keeps_youtubes_exit_when_recording_fails(env, capsys, monkeypatch):
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar=SIDE)
+    baseline = revisions(env)
+
+    def refused(*a, **k):
+        raise StoreError("the store refused the write (connection exception)")
+
+    monkeypatch.setattr(store_source, "record_applied", refused)
+    code, out = run(capsys, "update", str(env.target), "--execute")
+    assert code == 0 and out["returncode"] == 0 and env.studio.calls[-1][-1] == "abcDEF12345"
+    assert out["warnings"] == [("YouTube has the update; recording it in the store failed: the store refused the "
+                                "write (connection exception)")]
+    assert revisions(env) == baseline

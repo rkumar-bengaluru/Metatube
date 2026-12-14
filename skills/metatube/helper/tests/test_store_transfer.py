@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -11,8 +12,12 @@ from ruamel.yaml import YAML
 from metatube_helper import cli, ytstudio
 from metatube_helper.config import Config, save_config
 from metatube_helper.manifest import EpisodeRecord, Manifest, PlaylistRecord, load_manifest, save_manifest
+from metatube_helper.platforms import Metadata, youtube
+from metatube_helper.store.rows import PgStore
 from metatube_helper.store.transfer import HEADER
 from metatube_helper.ytstudio import RunResult
+from store_seed import remove_publication as remove
+from store_seed import seed_v1
 from test_store_mode import R1, R2, eps_home, row, source, write_p
 
 pytestmark = pytest.mark.docker
@@ -79,9 +84,16 @@ def table(db_url, name):
 
 
 def videos(db_url):
+    """(channel, episode, lang, run_id, short) -> (post id, the sidecar joined back without its video_id) of every
+    publication not removed."""
     with psycopg.connect(db_url, autocommit=True) as c:
-        return {(ch, ep, lang, run_id, n): (vid, side) for ch, ep, lang, run_id, n, vid, side in c.execute(
-            "SELECT channel_id, episode, lang, run_id, short_number, video_id, sidecar FROM metatube.yt_video")}
+        rows = c.execute(
+            "SELECT d.account_id, p.episode, p.lang, p.run_id, p.short_number, p.post_id, p.title, p.description, "
+            "p.tags, p.platform_meta FROM metatube.publication p "
+            "JOIN metatube.destination d ON d.id = p.destination_id "
+            "WHERE p.status <> 'removed'").fetchall()
+    return {(ch, ep, lang, run_id, n): (vid, youtube.join(Metadata(title, desc, tags, meta), None))
+            for ch, ep, lang, run_id, n, vid, title, desc, tags, meta in rows}
 
 
 def test_import_dry_run_writes_nothing(env, capsys):
@@ -92,11 +104,11 @@ def test_import_dry_run_writes_nothing(env, capsys):
         actions.setdefault((i["table"], i["key"]), []).append(i["action"])
     assert {a for v in actions.values() for a in v} == {"insert", "unchanged"}
     # the sidecar file inserts the row; metatube.yaml's record of the same id is then unchanged
-    assert actions[("yt_video", f"myrepo/cube-gs/ep1/en/{R1}")] == ["insert", "unchanged"]
-    assert actions[("yt_playlist", "myrepo/cube-gs/-/en#shorts")] == ["insert"]
+    assert actions[("publication", f"myrepo/cube-gs/ep1/en/{R1}")] == ["insert", "unchanged"]
+    assert actions[("collection", "myrepo/cube-gs/-/en#shorts")] == ["insert"]
     assert all(i["channel"] == "UCa" for i in out["items"])
     assert not any(i["detail"].replace("\\", "/").endswith("/shorts/short.yaml") for i in out["items"])
-    assert table(env.db_url, "yt_video") == [] and table(env.db_url, "channel") == []
+    assert table(env.db_url, "publication") == [] and table(env.db_url, "destination") == []
 
 
 def test_import_execute_then_again_is_unchanged(env, capsys):
@@ -171,7 +183,7 @@ def test_single_walker_maps_to_empty_episode(configured_store, tmp_path, capsys,
     code, out = run(capsys, "store", "import", str(src), "--execute")
     assert code == 0
     with psycopg.connect(configured_store.db_url, autocommit=True) as c:
-        assert c.execute("SELECT series, episode, video_id FROM metatube.yt_video").fetchall() == [
+        assert c.execute("SELECT series, episode, post_id FROM metatube.publication").fetchall() == [
             ("", "", "L1xxxxxxxxx")]
     assert load_raw(src)["episodes"]["video"]["video_id"] == "L1xxxxxxxxx"
 
@@ -253,14 +265,17 @@ def test_walker_sync_reports_stale_file(env, capsys):
     assert (env.src / "metatube.yaml").read_bytes() == before
 
 
-def test_pin_writes_yt_pin_and_exports(env, capsys):
+def test_pin_writes_pin_and_exports(env, capsys):
     run(capsys, "store", "import", str(env.src), "--execute")
     write_p(eps_home(env.src.parents[3]) / "ep2" / "video" / "en" / R2 / "cube-gs-ep2.mp4", "v")
     out = run(capsys, "walker-status", str(env.src))[1]
     assert next(e for e in out["episodes"] if e["key"] == "ep2")["run"]["run_id"] == R2
     code, out = run(capsys, "pin", str(env.src), "ep2", R1)
     assert code == 0 and out["pin_run"] == R1 and out["export"].endswith("metatube.yaml")
-    assert table(env.db_url, "yt_pin")[0][:6] == ("UCa", "myrepo", "cube-gs", "ep2", "en", R1)
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        assert c.execute("SELECT d.account_id, p.subject, p.series, p.episode, p.lang, p.pin_run FROM metatube.pin p "
+                         "JOIN metatube.destination d ON d.id = p.destination_id").fetchall() == [
+            ("UCa", "myrepo", "cube-gs", "ep2", "en", R1)]
     assert load_raw(env.src)["episodes"]["ep2"]["pin_run"] == R1
     out = run(capsys, "walker-status", str(env.src))[1]
     assert next(e for e in out["episodes"] if e["key"] == "ep2")["run"]["run_id"] == R1
@@ -293,7 +308,7 @@ def test_import_merges_manifest_id_into_file_without_one(env, capsys):
     merged = next(i for i in out["items"] if i["key"] == f"myrepo/cube-gs/ep2/en/{R1}" and i["action"] == "insert")
     assert merged["detail"].endswith("id from metatube.yaml; the file lacks it")
     vid, side = videos(env.db_url)[("UCa", "ep2", "en", R1, None)]
-    assert vid == "B2xxxxxxxxx" and side == {"title": "Café — intro", "category_id": "28", "video_id": "B2xxxxxxxxx"}
+    assert vid == "B2xxxxxxxxx" and side == {"title": "Café — intro", "category_id": "28"}
     assert load_raw(env.src)["episodes"]["ep2"]["video_id"] == "B2xxxxxxxxx"
 
 
@@ -365,3 +380,131 @@ def test_store_commands_in_file_mode_save_nothing(tmp_path, capsys):
     assert (s / "metatube.yaml").read_bytes() == before
     code, out = run(capsys, "store", "import", str(tmp_path / "myrepo"))
     assert code == 2 and "not a Walker" in out["error"]
+
+
+# -- the neutral tables ---------------------------------------------------------------------------------------------
+
+GOLDEN = Path(__file__).parent / "fixtures" / "export_golden" / "metatube.yaml"
+
+
+def test_export_bytes_unchanged_by_the_cutover(walker_dir_with, pg_url, tmp_path, capsys):
+    """seed_v1 through 0.7.1's SQL, cut over by migrate: the export is the golden one 0.7.1's own code made of the
+    same seed (fixtures/export_golden/README.md)."""
+    from conftest import migrate_walker
+
+    seed_v1(pg_url)
+    migrate_walker(pg_url)
+    store = PgStore(pg_url)
+    try:
+        store.migrate()
+    finally:
+        store.close()
+    walker_dir_with(config="store: {}\n", env=f"WALKER_STORE_URL={pg_url}\nWALKER_BLOB_CONNECTION=x\n")
+    save_config(Config(channel_id="UCa"))
+    episodes = [f"ep{i}" for i in range(1, 7)]
+    src = tmp_path / "sub" / ".walker" / "series" / "ser"
+    write_p(src / "series.yaml", f"format: walker/0.2\nseries: {{name: ser}}\nepisodes: [{', '.join(episodes)}]\n"
+                                 f"project: {{walked_tag: v1}}\n")
+    for ep in episodes:
+        write_p(src / ep / "walker.yaml", "format: walker/0.2\n")
+    code, out = run(capsys, "store", "export", str(src))
+    assert code == 0, out
+    assert (src / "metatube.yaml").read_bytes() == GOLDEN.read_bytes()
+
+
+def test_import_into_neutral_tables(env, capsys):
+    m = load_manifest(env.src)
+    m.episodes["ep1"].pin_run = R1
+    m.episodes["ep2"] = EpisodeRecord(blank_caption=True)
+    save_manifest(env.src, m)
+    code, out = run(capsys, "store", "import", str(env.src), "--execute")
+    assert code == 0, [i for i in out["items"] if i["action"] == "conflict"]
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        assert c.execute("SELECT platform, account_id, title FROM metatube.destination").fetchall() == [
+            ("youtube", "UCa", "A")]
+        cut = c.execute("SELECT platform, post_id, url, status, title, platform_meta FROM metatube.publication "
+                        "WHERE episode = 'ep1' AND lang = 'en' AND short_number IS NULL").fetchall()
+        assert cut == [("youtube", "A1xxxxxxxxx", "https://www.youtube.com/watch?v=A1xxxxxxxxx", "live",
+                        "Café — intro", {"category_id": "28"})]
+        assert c.execute("SELECT status FROM metatube.publication WHERE short_number = 2").fetchall() == [("draft",)]
+        assert c.execute("SELECT episode, lang, pin_run, blank_caption FROM metatube.pin ORDER BY episode").fetchall() \
+            == [("ep1", "en", R1, False), ("ep2", "en", None, True)]
+        assert c.execute("SELECT platform, kind, platform_id, title, platform_meta, added FROM metatube.collection "
+                         "ORDER BY kind").fetchall() == [
+            ("youtube", "episodes", "PL1", "Cube", {"privacy": "public"}, ["A1xxxxxxxxx"]),
+            ("youtube", "shorts", "PL2", "Cube Shorts", {"privacy": "public"}, ["S1xxxxxxxxx"])]
+    code, out = run(capsys, "store", "import", str(env.src))
+    assert code == 0 and {i["action"] for i in out["items"]} == {"unchanged"}, out["items"]
+    assert {i["table"] for i in out["items"]} == {"publication", "pin", "collection"}
+    assert run(capsys, "walker-sync", str(env.src)) == (0, {"store": True, "consistent": True, "differences": []})
+
+
+def test_import_pin_or_playlist_that_differs_is_conflict(env, capsys):
+    m = load_manifest(env.src)
+    m.episodes["ep1"].pin_run = R1
+    save_manifest(env.src, m)
+    run(capsys, "store", "import", str(env.src), "--execute")
+    raw = load_raw(env.src)
+    raw["episodes"]["ep1"]["pin_run"] = R2
+    raw["playlist"]["title"] = "Other"
+    raw["channels"] = {"UCb": {"shorts_playlist": {"id": "PL1", "title": "t", "description": "", "privacy": "public"}}}
+    YAML(typ="safe").dump(raw, env.src / "metatube.yaml")
+    code, out = run(capsys, "store", "import", str(env.src))
+    bad = {(i["table"], i["channel"]): i["detail"] for i in out["items"] if i["action"] == "conflict"}
+    assert code == 1 and set(bad) == {("pin", "UCa"), ("collection", "UCa"), ("collection", "UCb")}
+    assert bad[("pin", "UCa")] == f"the store pins {R1}, the file {R2}"
+    assert bad[("collection", "UCb")] == "playlist PL1 is already recorded for myrepo/cube-gs/en/episodes"
+
+
+def test_import_removed_id_is_conflict(env, capsys):
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="A1xxxxxxxxx")
+    remove(env.db_url, "A1xxxxxxxxx")
+    code, out = run(capsys, "store", "import", str(env.src), "--execute")
+    held = [i for i in out["items"] if i["key"] == f"myrepo/cube-gs/ep1/en/{R1}"]
+    assert code == 1 and out["executed"] is False
+    assert held and all(i["action"] == "conflict" for i in held)
+    assert "replaced by set-video-id --replace-deleted" in held[0]["detail"]
+
+
+def test_walker_sync_ignores_key_order_and_null_video_id(env, capsys):
+    run(capsys, "store", "import", str(env.src), "--execute")
+    # the same metadata: keys in another order, and an explicit `video_id: null` the row cannot hold
+    write_p(env.e2 / "cube-gs-ep2.yaml", 'category_id: "28"\ntitle: "Café — intro"\nvideo_id: null\n')
+    out = run(capsys, "walker-sync", str(env.src))[1]
+    assert out["differences"] == [], out
+    assert {i["action"] for i in run(capsys, "store", "import", str(env.src))[1]["items"]} == {"unchanged"}
+
+
+@pytest.mark.parametrize("meanwhile", ["pin", "playlist"])
+def test_import_refuses_a_pin_or_playlist_written_meanwhile(env, capsys, monkeypatch, meanwhile):
+    """A pin or playlist another writer records between the plan and its apply fails the whole import: nothing is
+    written (0.7.1's INSERT did the same)."""
+    from metatube_helper.store import transfer
+
+    m = load_manifest(env.src)
+    m.episodes["ep1"].pin_run = R1
+    save_manifest(env.src, m)
+    plan = transfer.plan_import
+
+    def plan_then_write(ctx, *a, **k):
+        items = plan(ctx, *a, **k)
+        with psycopg.connect(env.db_url, autocommit=True) as c:
+            c.execute("INSERT INTO metatube.destination (platform, account_id, title) VALUES ('youtube', 'UCa', 'A')")
+            dest = c.execute("SELECT id FROM metatube.destination").fetchone()[0]
+            if meanwhile == "pin":
+                c.execute("INSERT INTO metatube.pin (destination_id, subject, series, episode, lang, pin_run) "
+                          "VALUES (%s, 'myrepo', 'cube-gs', 'ep1', 'en', %s)", (dest, R2))
+            else:
+                c.execute("INSERT INTO metatube.collection (destination_id, platform, subject, series, lang, kind, "
+                          "platform_id, title, description) VALUES (%s, 'youtube', 'myrepo', 'cube-gs', 'en', "
+                          "'shorts', 'PLx', 'other', '')", (dest,))
+        return items
+
+    monkeypatch.setattr(transfer, "plan_import", plan_then_write)
+    code, out = run(capsys, "store", "import", str(env.src), "--execute")
+    assert code == 1 and "recorded meanwhile" in out["error"] and "nothing was imported" in out["error"]
+    assert videos(env.db_url) == {}
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM metatube.pin").fetchone()[0] == (1 if meanwhile == "pin" else 0)
+        assert c.execute("SELECT platform_id FROM metatube.collection").fetchall() == (
+            [] if meanwhile == "pin" else [("PLx",)])

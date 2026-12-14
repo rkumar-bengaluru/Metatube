@@ -1,4 +1,4 @@
-"""Series and Shorts playlists in store mode: yt_playlist rows of the profile's live channel, exported after a save."""
+"""Series and Shorts playlists in store mode: collections of the profile's live channel, exported after a save."""
 
 import json
 
@@ -60,7 +60,8 @@ def env(configured_store, tmp_path, monkeypatch):
 def playlists(db_url):
     with psycopg.connect(db_url, autocommit=True) as c:
         return {(r[0], r[1]): r[2:] for r in c.execute(
-            "SELECT channel_id, kind, playlist_id, title, privacy, added FROM metatube.yt_playlist")}
+            "SELECT d.account_id, c.kind, c.platform_id, c.title, c.platform_meta->>'privacy', c.added "
+            "FROM metatube.collection c JOIN metatube.destination d ON d.id = c.destination_id")}
 
 
 def exported(src):
@@ -138,7 +139,7 @@ def test_quota_reads_store_playlist(env, capsys):
     run(capsys, "playlist-draft", str(env.src), "--from", str(env.draft))
     assert run(capsys, "quota", str(env.src), "--mode", "update")[1]["playlist_creates"] == 1
     with psycopg.connect(env.db_url, autocommit=True) as c:
-        c.execute("UPDATE metatube.yt_playlist SET playlist_id = 'PL1'")
+        c.execute("UPDATE metatube.collection SET platform_id = 'PL1'")
     assert run(capsys, "quota", str(env.src), "--mode", "update")[1]["playlist_creates"] == 0
 
 

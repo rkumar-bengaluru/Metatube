@@ -17,6 +17,7 @@ class StoreContext:
     channel: str
     profile: str
     titles: dict[str, str]
+    warnings: list[str] = field(default_factory=list)  # added to the command's payload as `store_warnings`
     _blobs: object | None = field(default=None, repr=False)
 
     @property
@@ -35,9 +36,11 @@ def is_store_source(folder: Path) -> bool:
 
 
 def open_context(profile: str, channel: str | None) -> StoreContext:
-    """Open and check the configured store (StoreError when it cannot be used), and settle the command's channel
-    (RuntimeError when the profile's channel cannot be told)."""
+    """Open and check the configured store (StoreError when it cannot be used), promote the scheduled posts whose time
+    has passed (a failed promotion is a warning: the command still runs, and the next one promotes), and settle the
+    command's channel (RuntimeError when the profile's channel cannot be told)."""
     from metatube_helper.channel import default_channel
+    from metatube_helper.store.publications import promote_due
     from metatube_helper.store.rows import PgStore
 
     settings = load_settings()
@@ -46,12 +49,19 @@ def open_context(profile: str, channel: str | None) -> StoreContext:
     store = PgStore(settings.db_url)
     try:
         store.check()
+        try:
+            promote_due(store)
+        except StoreError as e:
+            warnings = [f"scheduled videos whose time has passed were not marked live: {e}"]
+        else:
+            warnings = []
         titles = store.channels()
         chosen = default_channel(profile, channel)
     except BaseException:
         store.close()
         raise
-    return StoreContext(store=store, settings=settings, channel=chosen, profile=profile, titles=titles)
+    return StoreContext(store=store, settings=settings, channel=chosen, profile=profile, titles=titles,
+                        warnings=warnings)
 
 
 def store_for(folder: Path, profile: str, channel: str | None) -> StoreContext | None:

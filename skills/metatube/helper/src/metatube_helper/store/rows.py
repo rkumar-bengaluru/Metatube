@@ -5,7 +5,9 @@ carry the URL): errors name the variable or the SQLSTATE class."""
 
 from __future__ import annotations
 
+import importlib.metadata
 import re
+import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,13 +15,27 @@ from pathlib import Path
 from metatube_helper.store.settings import StoreError
 
 MIGRATIONS = Path(__file__).parent / "migrations"
-COMPAT = 1
+COMPAT = 2
+CUTOVER = 3  # the migration file that moves yt_* into the neutral tables and moves compat from 1 to 2
 NEEDS = len(list(MIGRATIONS.glob("[0-9]*.sql")))
 WALKER_NEEDS = 1
 WALKER_COMPAT = 1
 SCHEMAS = ("metatube", "walker")
 
 MIGRATE = "run metatube-helper store migrate"
+BUSY = "another MetaTube is writing to the store; try again"
+
+
+def _by() -> str:
+    try:
+        version = importlib.metadata.version("metatube-helper")
+    except importlib.metadata.PackageNotFoundError:
+        version = "unknown"
+    return f"metatube-helper {version} on {socket.gethostname()}"
+
+
+# who writes: set as `metatube.by` in every write transaction, read by publication revisions
+BY = _by()
 WALKER_MIGRATE = "run walker store migrate"
 
 # SQLSTATE classes, for a refusal message that says what kind of error it was and nothing of its text
@@ -41,12 +57,21 @@ def metatube_problem(found: tuple[int, int] | None) -> tuple[str, str] | None:
     if found is None:
         return "the metatube schema is missing", MIGRATE
     version, compat = found
+    if compat == 1 and version < CUTOVER:
+        return "the metatube schema is from before MetaTube 2.0's cutover (compat 1)", MIGRATE
     if compat != COMPAT:
         return (f"the metatube schema is compat {compat}, this MetaTube reads compat {COMPAT}",
                 "update MetaTube (another, incompatible release migrated the store)")
     if version < NEEDS:
         return f"the metatube schema is version {version}, this MetaTube needs {NEEDS} or newer", MIGRATE
     return None
+
+
+def _refuse_unmigratable(found: tuple[int, int] | None) -> None:
+    """Refuse a store `migrate` must not touch: one of another compat, except compat 1 while the cutover is pending."""
+    if found and found[1] != COMPAT and not (found[1] == 1 and found[0] < CUTOVER):
+        why, step = metatube_problem(found)
+        raise StoreError(f"{why}; {step}")
 
 
 def walker_problem(found: tuple[int, int] | None) -> tuple[str, str] | None:
@@ -68,26 +93,58 @@ def _sqlstate_class(sqlstate: str | None) -> str:
     return _SQLSTATE_CLASSES.get(code, f"SQLSTATE class {code or 'unknown'}")
 
 
-_KEY_DETAIL = re.compile(r"Key \((?P<col>[a-z_]+)\)=\((?P<val>[^)]*)\)")
+# `Key (video_id)=(X)`, or a composite key: `Key (platform, post_id)=(youtube, X)`
+_KEY_DETAIL = re.compile(r"Key \((?P<cols>[a-z_]+(?:, [a-z_]+)*)\)=\((?P<vals>[^)]*)\)")
+DRAFT_IFF_NO_POST = "a publication without a post id is a draft, and one with a post id is not"
+
+
+def _key(detail: str) -> dict[str, str]:
+    """The columns and values a key violation's detail names; empty when it names none."""
+    m = _KEY_DETAIL.search(detail)
+    if not m:
+        return {}
+    cols = m.group("cols").split(", ")
+    vals = m.group("vals").split(", ", len(cols) - 1)
+    return dict(zip(cols, vals, strict=False)) if len(vals) == len(cols) else {}
 
 
 def plain_error(e: Exception, profile: str | None = None) -> StoreError:
-    """A plain message for a refused write: an unregistered channel, a video id held by another row, the trigger's
-    own refusal; anything else names only its SQLSTATE class."""
+    """A plain message for a refused write: an unregistered channel, a post or playlist id held by another row, a
+    publication's status against its post id, the trigger's own refusal; anything else names only its SQLSTATE
+    class."""
     import psycopg.errors as pe
 
-    detail = getattr(getattr(e, "diag", None), "message_detail", None) or ""
-    m = _KEY_DETAIL.search(detail)
-    col, val = (m.group("col"), m.group("val")) if m else (None, None)
-    if isinstance(e, pe.ForeignKeyViolation) and col == "channel_id":
-        return StoreError(f"channel {val} is not registered; run channel register --profile {profile or '<profile>'}")
-    if isinstance(e, pe.UniqueViolation) and col == "video_id":
-        return StoreError(f"video {val} is already recorded for another video")
+    diag = getattr(e, "diag", None)
+    key = _key(getattr(diag, "message_detail", None) or "")
+    if isinstance(e, pe.ForeignKeyViolation) and set(key) == {"channel_id"}:
+        return StoreError(f"channel {key['channel_id']} is not registered; "
+                          f"run channel register --profile {profile or '<profile>'}")
+    if isinstance(e, pe.UniqueViolation):
+        for col in ("video_id", "post_id"):  # the post's own key, alone or with its platform
+            if set(key) in ({col}, {"platform", col}):
+                return StoreError(f"video {key[col]} is already recorded for another video")
+        if set(key) == {"platform", "platform_id"}:
+            return StoreError(f"playlist {key['platform_id']} is already recorded for another series")
+    if isinstance(e, pe.CheckViolation) and getattr(diag, "constraint_name", None) == "publication_draft_iff_no_post":
+        return StoreError(DRAFT_IFF_NO_POST)
     if isinstance(e, pe.RaiseException):
         text = getattr(getattr(e, "diag", None), "message_primary", None) or ""
         if text.startswith("metatube: "):  # the guard trigger's own words: video ids only
             return StoreError(text.removeprefix("metatube: "))
     return StoreError(f"the store refused the write ({_sqlstate_class(getattr(e, 'sqlstate', None))})")
+
+
+def migrate_error(e: Exception) -> StoreError:
+    """A failed migration: a lock not granted in time (55P03) or a deadlock (40P01) is another writer; the cutover's
+    count check says its own words (counts only); anything else names its SQLSTATE class. The transaction rolled back
+    either way, so the store is as it was."""
+    sqlstate = getattr(e, "sqlstate", None)
+    if sqlstate in ("55P03", "40P01"):
+        return StoreError(BUSY)
+    text = getattr(getattr(e, "diag", None), "message_primary", None) or ""
+    if sqlstate == "P0001" and text.startswith("metatube cutover: "):
+        return StoreError(text)
+    return StoreError(f"the migration failed ({_sqlstate_class(sqlstate)}; {type(e).__name__})")
 
 
 class PgStore:
@@ -148,11 +205,12 @@ class PgStore:
 
     @contextmanager
     def transaction(self) -> Iterator:
-        """One write transaction on the instance's connection; yields its cursor. psycopg errors pass through (map a
-        refused write with `plain_error`)."""
+        """One write transaction on the instance's connection, its writer named in `metatube.by`; yields its cursor.
+        psycopg errors pass through (map a refused write with `plain_error`)."""
         conn = self.open()
         with conn.transaction():
             with conn.cursor() as cur:
+                cur.execute("SELECT set_config('metatube.by', %s, true)", (BY,))
                 yield cur
 
     def try_lock(self, name: str) -> bool:
@@ -196,57 +254,114 @@ class PgStore:
             if found:
                 raise StoreError(f"{found[0]}; {found[1]}")
 
-    def migrate(self) -> list[int]:
-        """Apply the migration files the store lacks, each in one transaction, under an advisory lock so two machines
-        migrating at once apply each file once. Returns the numbers applied."""
+    @staticmethod
+    def _pending(found: tuple[int, int] | None) -> list[tuple[int, Path]]:
+        have = found[0] if found else 0
+        return [(number, path) for number, path in migration_files() if number > have]
+
+    def migrate(self, lock_timeout: str = "30s") -> dict:
+        """Apply the migration files the store lacks, all in one transaction, under an advisory lock so two machines
+        migrating at once apply each file once. `lock_timeout` bounds each lock request inside it. Returns
+        `{"applied": [numbers]}`, with `"cutover": {"before", "after", "notes"}` when 0003 ran."""
         import psycopg
 
         conn = self.open()
-        applied: list[int] = []
+        report = None
         try:
             conn.execute("SELECT pg_advisory_lock(hashtext('metatube.migrate'))")
             try:
                 found = self._version(conn.cursor(), "metatube")
-                if found and found[1] != COMPAT:
-                    why, step = metatube_problem(found)
-                    raise StoreError(f"{why}; {step}")
-                have = found[0] if found else 0
-                for number, path in migration_files():
-                    if number <= have:
-                        continue
-                    with conn.transaction():
-                        conn.execute(path.read_text(encoding="utf-8"))
-                        if number > 1:
-                            conn.execute("UPDATE metatube.schema_version SET version = %s, applied_at = now()",
-                                         (number,))
-                    applied.append(number)
+                _refuse_unmigratable(found)
+                pending = self._pending(found)
+                if pending:
+                    report = self._apply_pending(conn, pending, lock_timeout)
             finally:
                 try:
                     conn.execute("SELECT pg_advisory_unlock(hashtext('metatube.migrate'))")
                 except Exception:  # a dropped connection released the lock; keep the real error
                     pass
         except psycopg.Error as e:
-            raise StoreError(f"the migration failed ({_sqlstate_class(e.sqlstate)}; {type(e).__name__})") from None
-        return applied
+            raise migrate_error(e) from None
+        result: dict = {"applied": [number for number, _ in pending]}
+        if report is not None:
+            result["cutover"] = report
+        return result
 
-    # -- channels ---------------------------------------------------------------------------------------------
+    def _apply_pending(self, conn, files: list[tuple[int, Path]], lock_timeout: str) -> dict | None:
+        """Run `files` in order in one transaction on the connection's own `transaction()` (not `PgStore.transaction`:
+        `metatube.by` stays unset), with `lock_timeout` local to it. Each file sets its own version; the runner's
+        update after each is the same value. Before the cutover it takes 0003's lock and reads the counts and notes,
+        after it the counts again: the cutover's report, returned (None when the cutover was not among the files)."""
+        from metatube_helper.store import cutover
 
-    def register_channel(self, channel_id: str, title: str) -> None:
-        """Record a channel, or refresh its title."""
+        report = None
+        with conn.transaction():
+            conn.execute("SELECT set_config('lock_timeout', %s, true)", (lock_timeout,))
+            for number, path in files:
+                if number == CUTOVER:
+                    cur = conn.cursor()
+                    cur.execute(cutover.LOCK)
+                    report = {"before": cutover.counts(cur), "notes": cutover.notes(cur)}
+                conn.execute(path.read_text(encoding="utf-8"))
+                if number > 1:
+                    conn.execute("UPDATE metatube.schema_version SET version = %s, applied_at = now()", (number,))
+            if report is not None:
+                report = {"before": report["before"], "after": cutover.counts(conn.cursor()), "notes": report["notes"]}
+        return report
+
+    def preview(self) -> dict:
+        """What `migrate` would do, read in one read-only snapshot: no lock taken, no file run. `{"would_apply":
+        [numbers]}`, with `"cutover": {"before", "would_become", "notes"}` while 0003 is pending on a store that has
+        the old tables."""
+        from datetime import UTC, datetime
+
+        from metatube_helper.store import cutover
+
+        with self.snapshot() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            found = self._version(cur, "metatube")
+            _refuse_unmigratable(found)
+            pending = [number for number, _ in self._pending(found)]
+            out: dict = {"would_apply": pending}
+            if CUTOVER in pending and cutover.before_cutover(cur):
+                out["cutover"] = cutover.preview(cur, datetime.now(UTC))
+        return out
+
+    # -- destinations -----------------------------------------------------------------------------------------
+
+    def register_destination(self, platform: str, account_id: str, title: str) -> int:
+        """Record an account on a platform, or refresh its title; returns its id."""
         import psycopg
 
         try:
             with self.transaction() as cur:
-                cur.execute("INSERT INTO metatube.channel (channel_id, title) VALUES (%s, %s) "
-                            "ON CONFLICT (channel_id) DO UPDATE SET title = EXCLUDED.title", (channel_id, title))
+                cur.execute("INSERT INTO metatube.destination (platform, account_id, title) VALUES (%s, %s, %s) "
+                            "ON CONFLICT (platform, account_id) DO UPDATE SET title = EXCLUDED.title RETURNING id",
+                            (platform, account_id, title))
+                return cur.fetchone()[0]
         except psycopg.Error as e:
             raise plain_error(e) from None
 
+    def destinations(self) -> list[tuple[str, str, str]]:
+        """Registered destinations: (platform, account_id, title), by platform then account."""
+        def work(conn):
+            return conn.execute("SELECT platform, account_id, title FROM metatube.destination "
+                                "ORDER BY platform, account_id").fetchall()
+
+        return self._read(work)
+
+    # -- channels ---------------------------------------------------------------------------------------------
+
+    def register_channel(self, channel_id: str, title: str) -> None:
+        """Record a YouTube channel (a destination), or refresh its title."""
+        self.register_destination("youtube", channel_id, title)
+
     def channels(self) -> dict[str, str]:
-        """Registered channels: id -> title."""
+        """Registered YouTube channels: id -> title."""
         def work(conn):
             cur = conn.cursor()
-            cur.execute("SELECT channel_id, title FROM metatube.channel ORDER BY channel_id")
+            cur.execute("SELECT account_id, title FROM metatube.destination WHERE platform = 'youtube' "
+                        "ORDER BY account_id")
             return {cid: title for cid, title in cur.fetchall()}
 
         return self._read(work)
