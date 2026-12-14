@@ -73,13 +73,14 @@ def env(configured_store, tmp_path):
         sidecar={"title": "Short one"})
     with psycopg.connect(configured_store.db_url, autocommit=True) as c:
         for vid, at in (("abcDEF12345", 0.42), ("shoDEF12345", 0.5)):
-            c.execute("INSERT INTO metatube.yt_daily (video_id, day, views, minutes) VALUES "
-                      "(%s, '2026-12-09', 30, 30), (%s, '2026-12-10', 10, 10)", (vid, vid))
-            c.execute("INSERT INTO metatube.yt_retention (video_id, views_at_fetch, points) VALUES (%s, 40, %s)",
-                      (vid, Jsonb(curve(at, 0.35))))
-        c.execute("INSERT INTO metatube.yt_traffic (video_id, source, views, start_day, end_day) VALUES "
-                  "('abcDEF12345', 'YT_SEARCH', 25, '2026-12-01', '2026-12-11'), "
-                  "('abcDEF12345', 'SUGGESTED', 15, '2026-12-01', '2026-12-11')")
+            c.execute("INSERT INTO metatube.publication_daily (platform, post_id, day, views, minutes) VALUES "
+                      "('youtube', %s, '2026-12-09', 30, 30), ('youtube', %s, '2026-12-10', 10, 10)", (vid, vid))
+            c.execute("INSERT INTO metatube.publication_retention (platform, post_id, views_at_fetch, points) "
+                      "VALUES ('youtube', %s, 40, %s)", (vid, Jsonb(curve(at, 0.35))))
+        c.execute("INSERT INTO metatube.publication_traffic (platform, post_id, source, views, start_day, end_day) "
+                  "VALUES ('youtube', 'abcDEF12345', 'YT_SEARCH', 25, '2026-12-01', '2026-12-11'), "
+                  "('youtube', 'abcDEF12345', 'SUGGESTED', 15, '2026-12-01', '2026-12-11'), "
+                  "('x', 'abcDEF12345', 'OTHER', 99, '2026-12-01', '2026-12-11')")  # another platform's post
     return configured_store
 
 
@@ -102,9 +103,10 @@ def test_report_without_timeline_or_fetch(env, capsys):
     md = run(capsys, "analytics", "report", str(env.src))[1]["markdown"]
     assert "## Two (ep2DEF12345)\n\nNo analytics fetched yet" in md
     with psycopg.connect(env.db_url, autocommit=True) as c:
-        c.execute("INSERT INTO metatube.yt_daily (video_id, day, views) VALUES ('ep2DEF12345', '2026-12-09', 5)")
-        c.execute("INSERT INTO metatube.yt_retention (video_id, points) VALUES ('ep2DEF12345', %s)",
-                  (Jsonb(curve(0.42, 0.35)),))
+        c.execute("INSERT INTO metatube.publication_daily (platform, post_id, day, views) VALUES "
+                  "('youtube', 'ep2DEF12345', '2026-12-09', 5)")
+        c.execute("INSERT INTO metatube.publication_retention (platform, post_id, points) VALUES "
+                  "('youtube', 'ep2DEF12345', %s)", (Jsonb(curve(0.42, 0.35)),))
     md = run(capsys, "analytics", "report", str(env.src))[1]["markdown"]
     assert "at 42% of the video (-35%): sentence unknown" in md.split("## Two")[1]
 

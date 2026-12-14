@@ -1,6 +1,6 @@
-"""YouTube analytics of a Walker source's videos: `fetch` (from YouTube into `yt_daily`, `yt_traffic` and
-`yt_retention`) and `report` (Markdown from those tables, read-only, with the sentence on screen at each drop of the
-retention curve).
+"""YouTube analytics of a Walker source's videos: `fetch` (from YouTube into `publication_daily`,
+`publication_traffic` and `publication_retention`, keyed by (platform, post_id) with platform 'youtube') and `report`
+(Markdown from those tables, read-only, with the sentence on screen at each drop of the retention curve).
 
 Daily numbers and traffic sources come from `ytstudio analytics query -o json --raw` (a JSON list of records keyed by
 column name); the retention curve from `yt_analytics.py` under ytstudio's Python (its dimension is not in ytstudio's
@@ -13,7 +13,8 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from metatube_helper.store import walker_read
+from metatube_helper.platforms import youtube
+from metatube_helper.store import publications, walker_read
 from metatube_helper.store.keys import YtKey
 from metatube_helper.store.settings import StoreError
 from metatube_helper.walker import WalkerSource
@@ -99,22 +100,16 @@ def _owner(src: WalkerSource) -> tuple[str, str]:
     return str(src.repo_name), (str(src.series_name) if src.kind == "series" else "")
 
 
+ROW_KEYS = ("channel_id", "video_id", "episode", "lang", "run_id", "short_number", "sidecar", "published_at")
+YT = youtube.NAME  # the platform of every analytics row written here
+
+
 def video_rows(ctx, src: WalkerSource, lang: str | None, channel: str | None = None) -> list[dict]:
-    """The source's `yt_video` rows that hold a video id (of one language and channel when given)."""
+    """The source's YouTube posts that are scheduled or live (of one language and channel when given); `sidecar` is
+    the row's metadata joined back, `published_at` its `posted_at`."""
     subject, series = _owner(src)
-    sql = ("SELECT channel_id, video_id, episode, lang, run_id, short_number, sidecar, published_at "
-           "FROM metatube.yt_video WHERE subject = %s AND series = %s AND video_id IS NOT NULL")
-    params: list = [subject, series]
-    if lang:
-        sql += " AND lang = %s"
-        params.append(lang)
-    if channel:
-        sql += " AND channel_id = %s"
-        params.append(channel)
     with ctx.store.snapshot() as cur:
-        cur.execute(sql + " ORDER BY episode, lang, short_number NULLS FIRST, run_id, video_id", params)
-        names = [d.name for d in cur.description]
-        return [dict(zip(names, r)) for r in cur.fetchall()]
+        return [dict(zip(ROW_KEYS, r)) for r in publications.posted(cur, subject, series, lang, channel)]
 
 
 def _day(value) -> date | None:
@@ -131,7 +126,8 @@ def _day(value) -> date | None:
 
 
 def _published(ctx, row: dict, run, profile) -> date | None:
-    """The row's publish day; filled in from the sidecar's `uploaded_at`, else from YouTube, when the row has none."""
+    """The row's publish day; from the sidecar's `uploaded_at`, else from YouTube, when the row has none. The time is
+    stored in `posted_at` only when it has an offset (a bare date gives the day, nothing to store)."""
     if row["published_at"] is not None:
         return _day(row["published_at"])
     found = (row["sidecar"] or {}).get("uploaded_at")
@@ -145,19 +141,20 @@ def _published(ctx, row: dict, run, profile) -> date | None:
                 when = _json_of(r.stdout).get("published_at")
             except ValueError:
                 when = None
-    if not _day(when):
-        return None
+    day = _day(when)
+    stamp = youtube.offset_time(when)
+    if day is None or stamp is None:
+        return day
     import psycopg
 
     from metatube_helper.store.rows import plain_error
 
     try:
         with ctx.store.transaction() as cur:
-            cur.execute("UPDATE metatube.yt_video SET published_at = %s::timestamptz WHERE video_id = %s AND "
-                        "published_at IS NULL", (str(when), row["video_id"]))
+            publications.set_posted_at(cur, row["video_id"], stamp)
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
-    return _day(when)
+    return day
 
 
 class _Failed(Exception):
@@ -182,7 +179,8 @@ def fetch_one(ctx, row: dict, days: int, today: date, run, run_py, profile) -> d
     vid = row["video_id"]
     published = _published(ctx, row, run, profile)
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT max(day) FROM metatube.yt_daily WHERE video_id = %s", (vid,))
+        cur.execute("SELECT max(day) FROM metatube.publication_daily WHERE platform = %s AND post_id = %s",
+                    (YT, vid))
         last = cur.fetchone()[0]
     start = daily_start(last, published, today, days)
     window = daily_start(None, published, today, days)
@@ -201,22 +199,23 @@ def fetch_one(ctx, row: dict, days: int, today: date, run, run_py, profile) -> d
     try:
         with ctx.store.transaction() as cur:
             for d in daily:
-                cur.execute("INSERT INTO metatube.yt_daily (video_id, day, views, engaged_views, minutes, avd_s, avp, "
-                            "likes, shares, comments, subs_gained) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                            "ON CONFLICT (video_id, day) DO UPDATE SET views = EXCLUDED.views, engaged_views = "
+                cur.execute("INSERT INTO metatube.publication_daily (platform, post_id, day, views, engaged_views, "
+                            "minutes, avd_s, avp, likes, shares, comments, subs_gained) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                            "ON CONFLICT (platform, post_id, day) DO UPDATE SET views = EXCLUDED.views, engaged_views = "
                             "EXCLUDED.engaged_views, minutes = EXCLUDED.minutes, avd_s = EXCLUDED.avd_s, avp = "
                             "EXCLUDED.avp, likes = EXCLUDED.likes, shares = EXCLUDED.shares, comments = "
                             "EXCLUDED.comments, subs_gained = EXCLUDED.subs_gained, fetched_at = now()",
-                            (vid, d.day, d.views, d.engaged_views, d.minutes, d.avd_s, d.avp, d.likes, d.shares,
+                            (YT, vid, d.day, d.views, d.engaged_views, d.minutes, d.avd_s, d.avp, d.likes, d.shares,
                              d.comments, d.subs_gained))
-            cur.execute("DELETE FROM metatube.yt_traffic WHERE video_id = %s", (vid,))
+            cur.execute("DELETE FROM metatube.publication_traffic WHERE platform = %s AND post_id = %s", (YT, vid))
             for source, views in traffic:
-                cur.execute("INSERT INTO metatube.yt_traffic (video_id, source, views, start_day, end_day) "
-                            "VALUES (%s, %s, %s, %s, %s)", (vid, source, views, window, today))
+                cur.execute("INSERT INTO metatube.publication_traffic (platform, post_id, source, views, start_day, "
+                            "end_day) VALUES (%s, %s, %s, %s, %s, %s)", (YT, vid, source, views, window, today))
             if points:
-                cur.execute("INSERT INTO metatube.yt_retention (video_id, views_at_fetch, points) VALUES "
-                            "(%s, (SELECT sum(views) FROM metatube.yt_daily WHERE video_id = %s), %s)",
-                            (vid, vid, Jsonb(points)))
+                cur.execute("INSERT INTO metatube.publication_retention (platform, post_id, views_at_fetch, points) "
+                            "VALUES (%s, %s, (SELECT sum(views) FROM metatube.publication_daily WHERE platform = %s "
+                            "AND post_id = %s), %s)", (YT, vid, YT, vid, Jsonb(points)))
     except psycopg.Error as e:
         raise plain_error(e, profile) from None
     return {"days": len(daily), "traffic_sources": len(traffic),
@@ -299,13 +298,14 @@ def _video_report(ctx, src: WalkerSource, row: dict) -> list[str]:
     vid = row["video_id"]
     title = (row["sidecar"] or {}).get("title") or vid
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT sum(views), sum(minutes), min(day) FROM metatube.yt_daily WHERE video_id = %s", (vid,))
+        cur.execute("SELECT sum(views), sum(minutes), min(day) FROM metatube.publication_daily WHERE platform = %s "
+                    "AND post_id = %s", (YT, vid))
         views, minutes, first = cur.fetchone()
-        cur.execute("SELECT source, views FROM metatube.yt_traffic WHERE video_id = %s ORDER BY views DESC, source",
-                    (vid,))
+        cur.execute("SELECT source, views FROM metatube.publication_traffic WHERE platform = %s AND post_id = %s "
+                    "ORDER BY views DESC, source", (YT, vid))
         traffic = cur.fetchall()
-        cur.execute("SELECT points FROM metatube.yt_retention WHERE video_id = %s ORDER BY fetched_at DESC, id DESC "
-                    "LIMIT 1", (vid,))
+        cur.execute("SELECT points FROM metatube.publication_retention WHERE platform = %s AND post_id = %s "
+                    "ORDER BY fetched_at DESC, id DESC LIMIT 1", (YT, vid))
         curve = cur.fetchone()
     lines = [f"## {title} ({vid})", ""]
     views = int(views) if views is not None else None  # sum(bigint) is numeric

@@ -82,6 +82,12 @@ def write_metadata(cur, dest: int, key, sidecar: dict, post_id: str | None) -> N
         _insert(cur, dest, key, values)
 
 
+def insert(cur, dest: int, key, sidecar: dict, post_id: str | None) -> None:
+    """Insert the key's row from a sidecar, as write_metadata would; a row already there is a unique violation, never
+    overwritten (store import inserts only)."""
+    _insert(cur, dest, key, _values(sidecar, post_id))
+
+
 def replace(cur, dest: int, key, old: str, new: str, sidecar: dict) -> None:
     """Replace-deleted (YouTube said `old` is gone): the old row becomes `removed`, keeping its post id, revisions and
     analytics, and a new row of the same key holds `new` with the sidecar's metadata."""
@@ -179,6 +185,38 @@ def claimed(cur) -> dict[str, tuple]:
     return {r[0]: tuple(r[1:]) for r in cur.fetchall()}
 
 
+def posted(cur, subject: str, series: str, lang: str | None = None, channel: str | None = None,
+           platform: str = youtube.NAME) -> list[tuple]:
+    """(account, post id, episode, lang, run_id, short_number, the sidecar joined back, posted_at) of a series' posts
+    that are scheduled or live (a draft has no post; a removed one is gone), of one language and account when given;
+    by episode, language, cut before Shorts, run and post id."""
+    sql = ("SELECT d.account_id, p.post_id, p.episode, p.lang, p.run_id, p.short_number, p.title, p.description, "
+           "p.tags, p.platform_meta, p.posted_at FROM metatube.publication p JOIN metatube.destination d "
+           "ON d.id = p.destination_id WHERE p.platform = %s AND p.subject = %s AND p.series = %s AND "
+           "p.status IN ('scheduled', 'live')")
+    params: list = [platform, subject, series]
+    if lang:
+        sql += " AND p.lang = %s"
+        params.append(lang)
+    if channel:
+        sql += " AND d.account_id = %s"
+        params.append(channel)
+    cur.execute(sql + " ORDER BY p.episode, p.lang, p.short_number NULLS FIRST, p.run_id, p.post_id", params)
+    out = []
+    for account, post_id, episode, lg, run_id, short, title, description, tags, meta, posted_at in cur.fetchall():
+        sidecar = youtube.join(Metadata(title, description, list(tags) if tags is not None else None,
+                                        dict(meta or {})), post_id)
+        out.append((account, post_id, episode, lg, run_id, short, sidecar, posted_at))
+    return out
+
+
+def set_posted_at(cur, post_id: str, when: datetime, platform: str = youtube.NAME) -> None:
+    """Fill in a post's `posted_at` when it has none (a removed post is left as it is). No revision: it is not
+    metadata."""
+    cur.execute("UPDATE metatube.publication SET posted_at = %s WHERE platform = %s AND post_id = %s AND "
+                "posted_at IS NULL AND status <> 'removed'", (when, platform, post_id))
+
+
 # -- pins and playlists ---------------------------------------------------------------------------------------------
 
 def pins(cur, dest: int, subject: str, series: str, lang: str) -> list[tuple[str, str | None, bool]]:
@@ -220,6 +258,14 @@ def save_collection(cur, dest: int, subject: str, series: str, lang: str, kind: 
                 "platform_meta = metatube.collection.platform_meta || EXCLUDED.platform_meta, added = EXCLUDED.added",
                 (dest, youtube.NAME, subject, series, lang, kind, platform_id, title, description,
                  _jsonb({"privacy": privacy}), _jsonb(list(added))))
+
+
+def collection_holding(cur, platform_id: str, platform: str = youtube.NAME) -> tuple[str, str, str, str, str] | None:
+    """(account, subject, series, lang, kind) of the collection that holds a playlist id; None when none does."""
+    cur.execute("SELECT d.account_id, c.subject, c.series, c.lang, c.kind FROM metatube.collection c "
+                "JOIN metatube.destination d ON d.id = c.destination_id WHERE c.platform = %s AND c.platform_id = %s",
+                (platform, platform_id))
+    return cur.fetchone()
 
 
 # -- promotion ------------------------------------------------------------------------------------------------------
