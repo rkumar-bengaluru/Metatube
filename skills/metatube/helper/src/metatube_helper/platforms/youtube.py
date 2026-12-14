@@ -11,7 +11,7 @@ MOVED = ("title", "description", "tags")
 
 # A time counts only with an explicit offset. Unanchored: use with fullmatch (never `$`, which matches before
 # a trailing newline). Task 2's SQL copies it between ^ and $.
-PUBLISH_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})")
+PUBLISH_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})", re.ASCII)
 
 TIME_CASES = ["2027-01-01T00:00:00", "2027-01-01T00:00:00Z", "2027-01-01T00:00:00+05:30", "2027-01-01 00:00+0530",
               "2027-01-01T00:00:00+00:00\n", "2027-02-30T00:00:00+00:00", "tomorrow", "now", "infinity", "soon",

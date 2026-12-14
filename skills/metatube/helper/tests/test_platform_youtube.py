@@ -80,3 +80,14 @@ def test_post_gone_maps_video_exists(monkeypatch):
     for exists, gone in [(False, True), (True, False), (None, None)]:
         monkeypatch.setattr(ytstudio, "video_exists", lambda vid, profile, e=exists: e)
         assert youtube.post_gone("v", "p") is gone
+
+
+def test_offset_time_rejects_non_ascii_digits():
+    assert youtube.offset_time("2027-01-01T00:00:00+00:00") is not None
+    assert youtube.offset_time("٢٠٢٧-01-01T00:00:00+00:00") is None
+
+
+def test_posted_sidecar_round_trips():
+    sidecar = {"title": "T", "publish_at": "2027-01-01T00:00:00+00:00", "video_id": "abc",
+               "uploaded_at": "2026-12-11T10:00:00+05:30"}
+    assert youtube.join(youtube.split(sidecar), "abc") == sidecar
