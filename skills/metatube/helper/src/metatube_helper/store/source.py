@@ -1,5 +1,5 @@
 """A Walker source in store mode: its runs from the store and this machine, its manifest and sidecars from the
-`metatube` rows of one channel.
+publications, pins and playlists of one channel (their SQL is in `publications`).
 
 Runs: the store's synced runs of the owner, plus local run folders the store lacks (not yet synced); one run stored
 and here is listed once (the store gives its keys, the disk whether it is present). Video ids come from the rows of
@@ -15,7 +15,8 @@ from ruamel.yaml import YAML, YAMLError
 from metatube_helper.config import load_config
 from metatube_helper.manifest import MANIFEST_NAME, SINGLE_KEY, EpisodeRecord, Manifest, PlaylistRecord
 from metatube_helper.sidecars import LiveSidecarError, load_sidecar, replace_video_id, set_video_id, write_sidecar
-from metatube_helper.store import walker_read
+from metatube_helper.schema import Sidecar
+from metatube_helper.store import publications, walker_read
 from metatube_helper.store.rows import plain_error
 from metatube_helper.store.settings import StoreError
 from metatube_helper.walker import (
@@ -50,12 +51,10 @@ def episode_key(src: WalkerSource, episode: str) -> str:
 
 
 def video_rows(ctx, subject: str, series: str, episode: str, lang: str) -> dict[tuple[str, int | None], str | None]:
-    """(run_id, short_number) -> video_id of the channel's `yt_video` rows for one owner and language."""
+    """(run_id, short_number) -> video_id of the channel's publications of one owner and language."""
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT run_id, short_number, video_id FROM metatube.yt_video WHERE channel_id = %s "
-                    "AND subject = %s AND series = %s AND episode = %s AND lang = %s",
-                    (ctx.channel, subject, series, episode, lang))
-        return {(r, n): v for r, n, v in cur.fetchall()}
+        dest = publications.find_destination(cur, ctx.channel)
+        return {} if dest is None else publications.ids_of(cur, dest, subject, series, episode, lang)
 
 
 def _local_started(run_id: str, mtime: float) -> datetime:
@@ -186,27 +185,23 @@ def candidates(ctx, src: WalkerSource, episode: str | None, lang: str):
 
 
 def load_manifest_store(ctx, src: WalkerSource, lang: str, channel: str) -> Manifest:
-    """The manifest of one language on one channel, from `yt_pin`, the episode rows of `yt_video` and
-    `yt_playlist`; `metatube.yaml` is not read."""
+    """The manifest of one language on one channel, from its pins, its episode cuts that hold a video id and its
+    playlists; `metatube.yaml` is not read."""
     subject = str(src.repo_name)
     series = str(src.series_name) if src.kind == "series" else ""
     m = Manifest(repo=subject, lang=lang)
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT episode, pin_run, blank_caption FROM metatube.yt_pin WHERE channel_id = %s "
-                    "AND subject = %s AND series = %s AND lang = %s ORDER BY episode", (channel, subject, series, lang))
-        for episode, pin_run, blank in cur.fetchall():
+        dest = publications.find_destination(cur, channel)
+        if dest is None:
+            return m
+        for episode, pin_run, blank in publications.pins(cur, dest, subject, series, lang):
             m.episodes[episode_key(src, episode)] = EpisodeRecord(pin_run=pin_run, blank_caption=blank)
-        cur.execute("SELECT episode, run_id, video_id FROM metatube.yt_video WHERE channel_id = %s AND subject = %s "
-                    "AND series = %s AND lang = %s AND short_number IS NULL AND video_id IS NOT NULL "
-                    "ORDER BY episode, first_seen_at", (channel, subject, series, lang))
-        for episode, run_id, video_id in cur.fetchall():
+        for episode, run_id, video_id in publications.episode_posts(cur, dest, subject, series, lang):
             rec = m.episodes.setdefault(episode_key(src, episode), EpisodeRecord())
             if rec.video_id is None:
                 rec.run_id, rec.video_id = run_id, video_id
-        cur.execute("SELECT kind, playlist_id, title, description, privacy, added FROM metatube.yt_playlist "
-                    "WHERE channel_id = %s AND subject = %s AND series = %s AND lang = %s",
-                    (channel, subject, series, lang))
-        for kind, pid, title, description, privacy, added in cur.fetchall():
+        for kind, pid, title, description, privacy, added in publications.collections(cur, dest, subject, series,
+                                                                                      lang):
             record = PlaylistRecord(title, description, privacy, id=pid, added=list(added or []))
             if kind == "episodes":
                 m.playlist = record
@@ -221,14 +216,16 @@ def Jsonb(value):  # noqa: N802 - psycopg's adapter, imported only when a write 
     return _Jsonb(value)
 
 
-# -- sidecars and video ids in yt_video (store mode) ------------------------------------------------------------
+# -- sidecars and video ids in publications (store mode) --------------------------------------------------------
 
-_KEY_WHERE = ("channel_id = %s AND subject = %s AND series = %s AND episode = %s AND lang = %s AND run_id = %s "
-              "AND short_number IS NOT DISTINCT FROM %s")
+_FILE_ORDER = list(Sidecar.model_fields)
 
 
-def _key_params(channel: str, key) -> tuple:
-    return (channel, key.subject, key.series, key.episode, key.lang, key.run_id, key.short_number)
+def file_order(sidecar: dict) -> dict:
+    """A sidecar from the store in the order of a file MetaTube writes: the schema's keys in its order, then any
+    other key. (A row keeps no order: its columns and `platform_meta` come back in another.)"""
+    rank = {k: i for i, k in enumerate(_FILE_ORDER)}
+    return {k: sidecar[k] for k in sorted(sidecar, key=lambda k: (rank.get(k, len(rank)), str(k)))}
 
 
 def sidecar_json(data) -> dict:
@@ -269,9 +266,8 @@ def mirror_channel(source: Path | None) -> str | None:
 def get_sidecar(ctx, key, channel: str) -> tuple[dict, str | None] | None:
     """(sidecar, video_id) of the channel's row for `key`; None when there is none."""
     with ctx.store.snapshot() as cur:
-        cur.execute(f"SELECT sidecar, video_id FROM metatube.yt_video WHERE {_KEY_WHERE}", _key_params(channel, key))
-        found = cur.fetchone()
-    return (found[0], found[1]) if found else None
+        dest = publications.find_destination(cur, channel)
+        return None if dest is None else publications.get(cur, dest, key)
 
 
 def file_video_id(file: Path | None) -> str | None:
@@ -283,32 +279,29 @@ def file_video_id(file: Path | None) -> str | None:
 
 def put_sidecar(ctx, key, channel: str, data, file: Path | None) -> None:
     """Write the channel's row for `key` and, after it commits, the sidecar file (`file`: only the mirror channel's,
-    only when the run folder is here). A `video_id` that differs from the row's, or a file that holds another id than
-    the row, refuses before anything is written."""
+    only when the run folder is here), as `data` is: its keys in its order. A `video_id` that differs from the row's,
+    or a file that holds another id than the row, refuses before anything is written. A row whose metadata is already
+    `data`'s is left as it is."""
     import psycopg
+
+    from metatube_helper.platforms import youtube
 
     body = sidecar_json(data)
     new_id = body.get("video_id")
     try:
         with ctx.store.transaction() as cur:
-            cur.execute(f"SELECT video_id FROM metatube.yt_video WHERE {_KEY_WHERE} FOR UPDATE",
-                        _key_params(channel, key))
-            found = cur.fetchone()
-            row_id = found[0] if found else None
+            dest = publications.destination_id(cur, channel, profile=ctx.profile)
+            found = publications.get(cur, dest, key, lock=True)
+            row_id = found[1] if found else None
             if row_id and new_id != row_id:
                 raise LiveSidecarError(f"video_id {row_id} is live and cannot be changed or removed")
             final = row_id or new_id
-            if found:
-                cur.execute(f"UPDATE metatube.yt_video SET sidecar = %s, video_id = %s, sidecar_updated_at = now() "
-                            f"WHERE {_KEY_WHERE}", (Jsonb(body), final, *_key_params(channel, key)))
-            else:
-                cur.execute("INSERT INTO metatube.yt_video (channel_id, subject, series, episode, lang, run_id, "
-                            "short_number, sidecar, video_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                            (*_key_params(channel, key), Jsonb(body), final))
             fid = file_video_id(file)
             if fid and fid != final:
                 raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
                                        f"{'has ' + final if final else 'has none'}; nothing was written")
+            if found is None or final != row_id or not youtube.same_metadata(found[0], body):
+                publications.write_metadata(cur, dest, key, body, final)
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
     if file is not None:
@@ -318,15 +311,15 @@ def put_sidecar(ctx, key, channel: str, data, file: Path | None) -> None:
 def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | None = None,
                      file: Path | None = None, sidecar: dict | None = None) -> None:
     """Record the video id in the channel's row (which must exist). With `replace_old` (the caller checked the
-    channel, and YouTube said the old video is gone), the trigger lets the id change and `uploaded_at` is dropped.
-    The file (the mirror channel's, when the run folder is here) is updated after the row commits."""
+    channel, and YouTube said the old video is gone), the old row is marked removed and a new row of the same key
+    holds the new id, without `uploaded_at`. The file (the mirror channel's, when the run folder is here) is updated
+    after the rows commit; a missing one is written in the schema's key order."""
     import psycopg
 
     try:
         with ctx.store.transaction() as cur:
-            cur.execute(f"SELECT sidecar, video_id FROM metatube.yt_video WHERE {_KEY_WHERE} FOR UPDATE",
-                        _key_params(channel, key))
-            found = cur.fetchone()
+            dest = publications.find_destination(cur, channel)
+            found = None if dest is None else publications.get(cur, dest, key, lock=True)
             if found is None:
                 raise StoreError(f"no sidecar for this video on channel {channel}; "
                                  f"write-sidecar --channel {channel} first")
@@ -334,7 +327,6 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
             if replace_old:
                 if row_id != replace_old:
                     raise LiveSidecarError(f"the store's row has video_id {row_id}, not {replace_old}")
-                cur.execute("SELECT set_config('metatube.replace_video_id', %s, true)", (replace_old,))
                 body.pop("uploaded_at", None)
             elif row_id and row_id != video_id:
                 raise LiveSidecarError(f"already has video_id {row_id}")
@@ -343,17 +335,16 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
             if fid and fid not in (row_id, video_id):
                 raise LiveSidecarError(f"{file.name} holds video_id {fid}, the store's row "
                                        f"{'has ' + row_id if row_id else 'has none'}; nothing was written")
-            if row_id != video_id or replace_old or sidecar is not None:  # the same id again: the file is repaired
-                published = body.get("uploaded_at") if isinstance(body.get("uploaded_at"), str) else None
-                cur.execute(f"UPDATE metatube.yt_video SET video_id = %s, sidecar = %s, sidecar_updated_at = now(), "
-                            f"published_at = coalesce(%s::timestamptz, published_at) WHERE {_KEY_WHERE}",
-                            (video_id, Jsonb(body), published, *_key_params(channel, key)))
+            if replace_old:
+                publications.replace(cur, dest, key, replace_old, video_id, body)
+            elif row_id != video_id or sidecar is not None:  # the same id again: the file is repaired
+                publications.write_metadata(cur, dest, key, body, video_id)
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
     if file is None:
         return
     if not file.is_file():
-        write_sidecar(file, body)
+        write_sidecar(file, file_order(body))
     elif replace_old and file_video_id(file) == replace_old:
         replace_video_id(file, video_id, expected_old=replace_old)
     else:
@@ -361,38 +352,37 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
 
 
 def save_manifest_store(ctx, src: WalkerSource, m: Manifest, channel: str) -> None:
-    """Write a language's pins (`yt_pin`) and playlists (`yt_playlist`) for one channel. Never a video id: those
-    change only through `put_sidecar` and `set_row_video_id`. The channel must be registered."""
+    """Write a language's pins and playlists for one channel. Never a video id: those change only through
+    `put_sidecar` and `set_row_video_id`. The channel must be registered."""
     import psycopg
 
     subject = str(src.repo_name)
     series = str(src.series_name) if src.kind == "series" else ""
     try:
         with ctx.store.transaction() as cur:
+            dest = publications.destination_id(cur, channel, profile=ctx.profile)
             for key, rec in m.episodes.items():
                 episode = "" if src.kind == "single" else key
-                cur.execute("SELECT 1 FROM metatube.yt_pin WHERE channel_id = %s AND subject = %s AND series = %s "
-                            "AND episode = %s AND lang = %s", (channel, subject, series, episode, m.lang))
-                if cur.fetchone() is None and not rec.pin_run and not rec.blank_caption:
-                    continue
-                cur.execute("INSERT INTO metatube.yt_pin (channel_id, subject, series, episode, lang, pin_run, "
-                            "blank_caption) VALUES (%s, %s, %s, %s, %s, %s, %s) "
-                            "ON CONFLICT (channel_id, subject, series, episode, lang) DO UPDATE SET "
-                            "pin_run = EXCLUDED.pin_run, blank_caption = EXCLUDED.blank_caption",
-                            (channel, subject, series, episode, m.lang, rec.pin_run, bool(rec.blank_caption)))
+                publications.save_pin(cur, dest, subject, series, episode, m.lang, rec.pin_run,
+                                      bool(rec.blank_caption))
             if src.kind == "series":
                 for kind, record in (("episodes", m.playlist), ("shorts", m.shorts_playlist)):
-                    if record is None:
-                        continue
-                    cur.execute("INSERT INTO metatube.yt_playlist (channel_id, subject, series, lang, kind, "
-                                "playlist_id, title, description, privacy, added) "
-                                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                                "ON CONFLICT (channel_id, subject, series, lang, kind) DO UPDATE SET "
-                                "playlist_id = EXCLUDED.playlist_id, title = EXCLUDED.title, "
-                                "description = EXCLUDED.description, privacy = EXCLUDED.privacy, "
-                                "added = EXCLUDED.added",
-                                (channel, subject, series, m.lang, kind, record.id, record.title,
-                                 record.description, record.privacy, Jsonb(list(record.added))))
+                    if record is not None:
+                        publications.save_collection(cur, dest, subject, series, m.lang, kind, record.id,
+                                                     record.title, record.description, record.privacy,
+                                                     list(record.added))
+    except psycopg.Error as e:
+        raise plain_error(e, ctx.profile) from None
+
+
+def record_applied(ctx, key, channel: str, sent: dict) -> None:
+    """Record an update YouTube took (`sent`: what it was sent) as the channel's row's `applied` revision."""
+    import psycopg
+
+    try:
+        with ctx.store.transaction() as cur:
+            publications.record_applied(cur, publications.destination_id(cur, channel, profile=ctx.profile), key,
+                                        sent)
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
 
@@ -400,10 +390,7 @@ def save_manifest_store(ctx, src: WalkerSource, m: Manifest, channel: str) -> No
 def channels_with_row(ctx, key) -> list[str]:
     """The channels that have a row for `key`."""
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT channel_id FROM metatube.yt_video WHERE subject = %s AND series = %s AND episode = %s "
-                    "AND lang = %s AND run_id = %s AND short_number IS NOT DISTINCT FROM %s ORDER BY channel_id",
-                    (key.subject, key.series, key.episode, key.lang, key.run_id, key.short_number))
-        return [r[0] for r in cur.fetchall()]
+        return publications.channels_with_row(cur, key)
 
 
 def run_video_file(ctx, key, folder: Path) -> tuple[str, walker_read.StoredFile | None]:
@@ -439,7 +426,7 @@ def stage_upload(ctx, key, video: Path, stored, sidecar: dict, into: Path) -> Pa
         thumb = video.with_suffix(ext)
         if thumb.is_file():
             shutil.copy2(thumb, into / thumb.name)
-    write_sidecar(dest.with_suffix(".yaml"), sidecar)
+    write_sidecar(dest.with_suffix(".yaml"), file_order(sidecar))
     return dest
 
 

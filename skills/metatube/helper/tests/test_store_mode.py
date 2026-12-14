@@ -14,7 +14,7 @@ import pytest
 from metatube_helper import cli
 from metatube_helper.config import Config, save_config
 from metatube_helper.match import ChannelVideo
-from store_seed import seed_blobs, seed_walker_run, sha
+from store_seed import seed_blobs, seed_publication, seed_walker_run, sha
 
 HELPER = Path(__file__).resolve().parents[1]
 R1, R2 = "20261201-100000", "20261202-100000"
@@ -56,13 +56,10 @@ def local_run(tmp_path, ep, lang, run_id, name=None, sidecar: str | None = None,
 
 
 def row(db_url, channel, episode, lang, run_id, video_id=None, short=None, series="cube-gs", sidecar=None):
-    with psycopg.connect(db_url, autocommit=True) as c:
-        c.execute("INSERT INTO metatube.channel (channel_id, title) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                  (channel, channel.removeprefix("UC").upper()))
-        c.execute("INSERT INTO metatube.yt_video (channel_id, video_id, subject, series, episode, lang, run_id, "
-                  "short_number, sidecar) VALUES (%s, %s, 'myrepo', %s, %s, %s, %s, %s, %s)",
-                  (channel, video_id, series, episode, lang, run_id, short,
-                   psycopg.types.json.Jsonb(sidecar or {"title": "t"})))
+    """One publication of `myrepo` on `channel` (registered as its id without `UC`, upper-cased: UCa is A)."""
+    seed_publication(db_url, channel, subject="myrepo", series=series, episode=episode, lang=lang, run_id=run_id,
+                     short=short, post_id=video_id, sidecar=sidecar or {"title": "t"},
+                     title=channel.removeprefix("UC").upper())
 
 
 def sql(db_url, text, params=()):
@@ -259,11 +256,13 @@ def test_status_reads_pins_and_playlists_from_store(store_src, capsys):
     _stored_run(store_src, run_id=R2)
     assert ep(run(capsys, "walker-status", str(store_src.src))[1])["run"]["run_id"] == R2
     row(store_src.db_url, "UCa", "ep1", "en", R1)  # registers UCa too
-    sql(store_src.db_url, "INSERT INTO metatube.yt_pin (channel_id, subject, series, episode, lang, pin_run) "
-                          "VALUES ('UCa', 'myrepo', 'cube-gs', 'ep1', 'en', %s)", (R1,))
-    sql(store_src.db_url, "INSERT INTO metatube.yt_playlist (channel_id, subject, series, lang, kind, playlist_id, "
-                          "title, description, privacy, added) VALUES ('UCa', 'myrepo', 'cube-gs', 'en', 'episodes', "
-                          "'PL1', 'Cube', 'd', 'public', '[\"abcDEF12345\"]')")
+    sql(store_src.db_url, "INSERT INTO metatube.pin (destination_id, subject, series, episode, lang, pin_run) "
+                          "SELECT id, 'myrepo', 'cube-gs', 'ep1', 'en', %s FROM metatube.destination "
+                          "WHERE account_id = 'UCa'", (R1,))
+    sql(store_src.db_url, "INSERT INTO metatube.collection (destination_id, platform, subject, series, lang, kind, "
+                          "platform_id, title, description, platform_meta, added) SELECT id, 'youtube', 'myrepo', "
+                          "'cube-gs', 'en', 'episodes', 'PL1', 'Cube', 'd', '{\"privacy\": \"public\"}', "
+                          "'[\"abcDEF12345\"]' FROM metatube.destination WHERE account_id = 'UCa'")
     out = run(capsys, "walker-status", str(store_src.src))[1]
     assert ep(out)["run"]["run_id"] == R1
     assert out["playlist"] == {"title": "Cube", "description": "d", "privacy": "public", "id": "PL1",
@@ -363,3 +362,47 @@ def test_match_skips_pruned_runs(store_src, capsys, monkeypatch, tmp_path):
     assert code == 0
     assert [(m["stem"], m["status"], m["video_id"]) for m in out["matches"]] == [
         ("cube-gs-ep2", "matched", "abcDEF12345")]  # ep1's run is pruned: nothing to match by file name
+
+
+def _scheduled(store, episode, publish_at) -> None:
+    """A scheduled post whose publish_at is `publish_at` (status set by hand, as a row scheduled earlier would be)."""
+    row(store.db_url, "UCa", episode, "en", R1, video_id=f"vid{episode}xxxxx",
+        sidecar={"title": "t", "privacy": "private", "publish_at": publish_at})
+    sql(store.db_url, "UPDATE metatube.publication SET status = 'scheduled' WHERE episode = %s", (episode,))
+
+
+def _statuses(db_url) -> tuple[dict, int]:
+    with psycopg.connect(db_url, autocommit=True) as c:
+        return (dict(c.execute("SELECT episode, status FROM metatube.publication").fetchall()),
+                c.execute("SELECT count(*) FROM metatube.publication_revision").fetchone()[0])
+
+
+@pytest.mark.docker
+def test_scheduled_is_promoted_when_due(store_src, capsys):
+    _scheduled(store_src, "ep1", "2026-01-01T10:00:00Z")
+    _scheduled(store_src, "ep2", f"{datetime.now(UTC).year + 1}-06-01T10:00:00+00:00")
+    before = _statuses(store_src.db_url)
+    assert before[0] == {"ep1": "scheduled", "ep2": "scheduled"}
+    assert run(capsys, "walker-status", str(store_src.src))[0] == 0
+    assert _statuses(store_src.db_url) == ({"ep1": "live", "ep2": "scheduled"}, before[1])
+
+
+@pytest.mark.docker
+def test_promote_due_not_on_store_status(store_src, capsys):
+    _scheduled(store_src, "ep1", "2026-01-01T10:00:00Z")
+    assert run(capsys, "store", "status")[0] == 0
+    assert run(capsys, "channel", "list")[0] == 0
+    assert _statuses(store_src.db_url)[0] == {"ep1": "scheduled"}
+
+
+@pytest.mark.docker
+def test_promote_due_counts_what_it_promoted(store_src):
+    from metatube_helper.store import publications
+    from metatube_helper.store.rows import PgStore
+
+    _scheduled(store_src, "ep1", "2026-01-01T10:00:00Z")
+    store = PgStore(store_src.db_url)
+    try:
+        assert publications.promote_due(store) == 1 and publications.promote_due(store) == 0
+    finally:
+        store.close()

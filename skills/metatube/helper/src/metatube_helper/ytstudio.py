@@ -156,15 +156,26 @@ def list_channel_videos(profile: str | None, limit: int = 50) -> list[ChannelVid
     ]
 
 
-def update_argv(video_id: str, sidecar: Mapping[str, Any], execute: bool) -> list[str]:
-    argv = ["videos", "update", "--title", str(sidecar["title"])]
+def update_fields(sidecar: Mapping[str, Any]) -> dict[str, Any]:
+    """What `update` sends YouTube: the title, and the description and tags when the sidecar has them."""
+    sent: dict[str, Any] = {"title": str(sidecar["title"])}
     if sidecar.get("description"):
-        argv += ["--description", str(sidecar["description"])]
-    tags = list(sidecar.get("tags") or [])
-    if any("," in str(t) for t in tags):
+        sent["description"] = str(sidecar["description"])
+    tags = [str(t) for t in sidecar.get("tags") or []]
+    if any("," in t for t in tags):
         raise ValueError("a tag contains a comma; ytstudio --tags splits on commas")
     if tags:
-        argv += ["--tags", ",".join(str(t) for t in tags)]
+        sent["tags"] = tags
+    return sent
+
+
+def update_argv(video_id: str, sidecar: Mapping[str, Any], execute: bool) -> list[str]:
+    sent = update_fields(sidecar)
+    argv = ["videos", "update", "--title", sent["title"]]
+    if "description" in sent:
+        argv += ["--description", sent["description"]]
+    if "tags" in sent:
+        argv += ["--tags", ",".join(sent["tags"])]
     if execute:
         argv.append("--execute")
     # Ids may start with "-"; after "--" click treats it as positional, not an option.

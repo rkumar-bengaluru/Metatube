@@ -138,15 +138,16 @@ def fingerprint(url: str) -> dict:
 
 def seed_publication(url: str, channel: str, *, subject: str, series: str = "", episode: str = "", lang: str = "en",
                      run_id: str, short: int | None = None, post_id: str | None = None,
-                     sidecar: dict | None = None) -> int:
-    """One YouTube publication (the store cut over, 0003), its channel's destination made when missing; the sidecar
-    split by the adapter, status and posted_at by its rules. Returns the publication's id."""
+                     sidecar: dict | None = None, title: str | None = None) -> int:
+    """One YouTube publication (the store cut over, 0003), its channel's destination made when missing (titled
+    `title`, else the channel id); the sidecar split by the adapter, status and posted_at by its rules. Returns the
+    publication's id."""
     meta = youtube.split(sidecar or {})
     status = youtube.status_of(post_id, meta.platform_meta, datetime.now(UTC))
     with psycopg.connect(url, autocommit=True) as conn, conn.transaction():
         cur = conn.cursor()
         cur.execute("INSERT INTO metatube.destination (platform, account_id, title) VALUES (%s, %s, %s) "
-                    "ON CONFLICT (platform, account_id) DO NOTHING", (youtube.NAME, channel, channel))
+                    "ON CONFLICT (platform, account_id) DO NOTHING", (youtube.NAME, channel, title or channel))
         cur.execute("SELECT id FROM metatube.destination WHERE platform = %s AND account_id = %s",
                     (youtube.NAME, channel))
         dest = cur.fetchone()[0]

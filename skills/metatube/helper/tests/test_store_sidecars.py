@@ -1,13 +1,19 @@
-"""Sidecars and video ids in yt_video: the row is the record, the file beside the video mirrors one channel."""
+"""Sidecars and video ids in publications: the row is the record, the file beside the video mirrors one channel."""
 
 import json
 
 import psycopg
 import pytest
+from ruamel.yaml import YAML
 
 from metatube_helper import cli, ytstudio
 from metatube_helper.config import Config, save_config
+from metatube_helper.platforms import Metadata, youtube
 from metatube_helper.sidecars import load_sidecar, write_sidecar
+from metatube_helper.store import publications
+from metatube_helper.store import source as store_source
+from metatube_helper.store.keys import YtKey
+from metatube_helper.store.settings import StoreError
 from metatube_helper.ytstudio import RunResult
 from test_store_mode import R1, SIDECAR, eps_home, row, source, write_p
 
@@ -43,10 +49,19 @@ def env(configured_store, tmp_path, yt):
 
 
 def rows(db_url, episode="ep1"):
+    """account -> (post id, the sidecar joined back) of the episode's publications not removed."""
     with psycopg.connect(db_url, autocommit=True) as c:
-        return {ch: (vid, side) for ch, vid, side in c.execute(
-            "SELECT channel_id, video_id, sidecar FROM metatube.yt_video WHERE episode = %s AND short_number IS NULL",
-            (episode,)).fetchall()}
+        return {ch: (post, youtube.join(Metadata(t, d, tags, pm), post)) for ch, post, t, d, tags, pm in c.execute(
+            "SELECT d.account_id, p.post_id, p.title, p.description, p.tags, p.platform_meta "
+            "FROM metatube.publication p JOIN metatube.destination d ON d.id = p.destination_id "
+            "WHERE p.episode = %s AND p.short_number IS NULL AND p.status <> 'removed'", (episode,)).fetchall()}
+
+
+def all_rows(db_url):
+    """(account, post id, status, title) of every publication, removed ones included, in id order."""
+    with psycopg.connect(db_url, autocommit=True) as c:
+        return c.execute("SELECT d.account_id, p.post_id, p.status, p.title FROM metatube.publication p "
+                         "JOIN metatube.destination d ON d.id = p.destination_id ORDER BY p.id").fetchall()
 
 
 def present(env):
@@ -85,7 +100,7 @@ def test_write_sidecar_refuses_changing_video_id(env, capsys):
     write_p(env.draft, SIDECAR + "video_id: xyzDEF12345\n")
     code, out = run(capsys, "write-sidecar", str(env.target), "--from", str(env.draft))
     assert code == 1 and "abcDEF12345" in out["error"]
-    assert rows(env.db_url)["UCa"] == ("abcDEF12345", {"title": "old"})
+    assert rows(env.db_url)["UCa"] == ("abcDEF12345", {"title": "old", "video_id": "abcDEF12345"})
 
 
 def test_two_channels_one_present_run(env, capsys, yt):
@@ -214,3 +229,168 @@ def test_store_unreachable_write_sidecar_writes_no_file(tmp_path, walker_dir_wit
     assert code == 1 and "store status" in out["error"] and not (run_dir / "cube-gs-ep1.yaml").exists()
     code, out = run(capsys, "set-video-id", str(run_dir / "cube-gs-ep1.yaml"), "abcDEF12345")
     assert code == 1 and "store status" in out["error"]
+
+
+# -- publications ---------------------------------------------------------------------------------------------------
+
+KEY = YtKey("myrepo", "cube-gs", "ep1", "en", R1, None)
+OLD, NEW = "abcDEF12345", "xyzDEF12345"
+
+
+def ctx_of(env, profile="default", channel="UCa"):
+    from metatube_helper.store.mode import StoreContext
+    from metatube_helper.store.rows import PgStore
+
+    return StoreContext(store=PgStore(env.db_url), settings=None, channel=channel, profile=profile, titles={})
+
+
+def replaced(env, capsys, monkeypatch):
+    """ep1 on UCa was OLD, deleted on YouTube, and replaced by NEW with set-video-id --replace-deleted."""
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id=OLD, sidecar={"title": "t", "category_id": "28"})
+    monkeypatch.setattr(cli, "video_exists", lambda vid, profile=None: False)
+    code, out = run(capsys, "set-video-id", str(env.target), NEW, "--replace-deleted")
+    assert code == 0, out
+
+
+def test_put_sidecar_splits_into_columns(env, capsys):
+    draft = {"title": "Café — intro", "description": "About it.", "tags": ["a", "b"], "privacy": "public",
+             "category_id": "28"}
+    write_p(env.draft, "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in draft.items()))
+    assert run(capsys, "write-sidecar", str(env.target), "--from", str(env.draft))[0] == 0
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        got = c.execute("SELECT title, description, tags, platform_meta FROM metatube.publication").fetchone()
+    assert Metadata(*got) == youtube.split(draft)
+    ctx = ctx_of(env)
+    try:
+        assert store_source.get_sidecar(ctx, KEY, "UCa") == (draft, None)
+    finally:
+        ctx.store.close()
+
+
+def test_draft_file_with_null_video_id_still_mirrors(env, capsys, monkeypatch):
+    present(env)
+    write_p(env.draft, SIDECAR + "video_id: null\n")
+    code, out = run(capsys, "write-sidecar", str(env.target), "--from", str(env.draft))
+    assert code == 0 and out["file_written"] is True and load_sidecar(env.target)["video_id"] is None
+    calls = []
+    monkeypatch.setattr(cli, "run_ytstudio", lambda args, profile=None: calls.append(args) or RunResult(
+        ["ytstudio", *args], 0, "", ""))
+    monkeypatch.setattr(cli, "list_channel_videos", lambda profile, limit=50: [])
+    code, out = run(capsys, "upload", str(env.run_dir))
+    assert code == 0 and out["staged"] is False and calls and "--execute" not in calls[0]
+
+
+def test_rewriting_an_unchanged_sidecar_leaves_the_file_as_it_was(env, capsys):
+    present(env)
+    write_p(env.draft, 'privacy: public\ntags: [b, a]\ntitle: "Café — intro"\ncategory_id: "28"\n')
+    assert run(capsys, "write-sidecar", str(env.target), "--from", str(env.draft))[0] == 0
+    before = env.target.read_bytes()
+    assert run(capsys, "write-sidecar", str(env.target), "--from", str(env.draft))[0] == 0
+    assert env.target.read_bytes() == before
+    assert list(load_sidecar(env.target)) == ["privacy", "tags", "title", "category_id"]
+
+
+def test_set_video_id_writes_a_missing_file_in_schema_order(env, capsys):
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"category_id": "28", "tags": ["a"], "privacy": "public",
+                                                       "title": "t", "description": "d"})
+    env.run_dir.mkdir(parents=True)
+    assert run(capsys, "set-video-id", str(env.target), OLD)[0] == 0
+    assert list(load_sidecar(env.target)) == ["title", "description", "privacy", "tags", "category_id", "video_id"]
+
+
+def test_replace_deleted_makes_removed_and_new_row(env, capsys, monkeypatch):
+    replaced(env, capsys, monkeypatch)
+    assert all_rows(env.db_url) == [("UCa", OLD, "removed", "t"), ("UCa", NEW, "live", "t")]
+    ctx = ctx_of(env)
+    try:
+        assert store_source.get_sidecar(ctx, KEY, "UCa") == ({"title": "t", "category_id": "28", "video_id": NEW}, NEW)
+    finally:
+        ctx.store.close()
+    with psycopg.connect(env.db_url, autocommit=True) as c:  # the old post keeps its baseline; the new one has its own
+        assert c.execute("SELECT r.post_id, r.kind FROM metatube.publication_revision r ORDER BY r.id").fetchall() == [
+            (OLD, "posted"), (NEW, "posted")]
+
+
+def test_replace_in_the_wrong_order_hits_the_key(env):
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id=OLD, sidecar={"title": "t"})
+    before = all_rows(env.db_url)
+    with psycopg.connect(env.db_url) as c:
+        with pytest.raises(psycopg.errors.UniqueViolation) as e, c.transaction(), c.cursor() as cur:
+            dest = publications.destination_id(cur, "UCa")
+            cur.execute("SELECT set_config('metatube.remove_post_id', %s, true)", (OLD,))
+            cur.execute("INSERT INTO metatube.publication (destination_id, platform, subject, series, episode, lang, "
+                        "run_id, post_id, url, status, title) VALUES (%s, 'youtube', 'myrepo', 'cube-gs', 'ep1', 'en', "
+                        "%s, %s, %s, 'live', 't')", (dest, R1, NEW, youtube.url_of(NEW)))
+            cur.execute(f"UPDATE metatube.publication SET status = 'removed' WHERE {publications.KEY_WHERE} "
+                        "AND post_id = %s", (*publications.key_params(dest, KEY), OLD))
+        assert e.value.diag.constraint_name == "publication_key"
+    assert all_rows(env.db_url) == before
+    with psycopg.connect(env.db_url) as c, c.transaction(), c.cursor() as cur:  # the right order passes
+        publications.replace(cur, publications.destination_id(cur, "UCa"), KEY, OLD, NEW, {"title": "t"})
+    assert [r[1:3] for r in all_rows(env.db_url)] == [(OLD, "removed"), (NEW, "live")]
+
+
+def test_removed_row_is_invisible_to_status_and_export(env, capsys, monkeypatch):
+    present(env)
+    replaced(env, capsys, monkeypatch)
+    out = run(capsys, "walker-status", str(env.src))[1]
+    e = next(x for x in out["episodes"] if x["key"] == "ep1")
+    assert e["video_id"] == NEW
+    code, out = run(capsys, "store", "export", str(env.src))
+    assert code == 0
+    raw = YAML(typ="safe").load((env.src / "metatube.yaml").read_text(encoding="utf-8"))
+    assert raw["videos"]["en"]["ep1"] == [{"run_id": R1, "short": None, "video_id": NEW}]
+    assert raw["episodes"]["ep1"]["video_id"] == NEW and OLD not in (env.src / "metatube.yaml").read_text("utf-8")
+
+
+def test_removed_post_keeps_its_analytics(env, capsys, monkeypatch):
+    replaced(env, capsys, monkeypatch)
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        c.execute("INSERT INTO metatube.publication_daily (platform, post_id, day, views) VALUES "
+                  "('youtube', %s, '2026-12-01', 10)", (OLD,))
+        assert c.execute("SELECT p.status, sum(a.views) FROM metatube.publication_daily a JOIN metatube.publication p "
+                         "ON p.platform = a.platform AND p.post_id = a.post_id GROUP BY p.status").fetchall() == [
+            ("removed", 10)]
+
+
+def test_import_of_a_removed_id_is_a_conflict(env, capsys, monkeypatch):
+    replaced(env, capsys, monkeypatch)
+    write_p(env.src / "metatube.yaml", f"repo: myrepo\nepisodes:\n  ep1: {{run_id: '{R1}', video_id: {OLD}}}\n")
+    _, out = run(capsys, "store", "import", str(env.src))
+    held = [i for i in out["items"] if i["table"] == "yt_video"]
+    assert held and all(i["action"] == "conflict" for i in held) and OLD in held[0]["detail"]
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM metatube.publication").fetchone()[0] == 2
+
+
+def test_posted_at_from_uploaded_at_is_strict(env, capsys, tmp_path):
+    from datetime import UTC, datetime
+
+    for episode, uploaded, vid, want in (("ep1", "2026-12-11T10:00:00+05:30", OLD, datetime(2026, 12, 11, 4, 30,
+                                                                                          tzinfo=UTC)),
+                                         ("ep2", "2026-12-11", NEW, None)):
+        row(env.db_url, "UCa", episode, "en", R1, sidecar={"title": "t", "uploaded_at": uploaded})
+        with psycopg.connect(env.db_url, autocommit=True) as c:  # a draft: set-video-id decides it
+            c.execute("UPDATE metatube.publication SET posted_at = NULL WHERE episode = %s", (episode,))
+        target = eps_home(tmp_path) / episode / "video" / "en" / R1 / f"cube-gs-{episode}.yaml"
+        assert run(capsys, "set-video-id", str(target), vid)[0] == 0
+        with psycopg.connect(env.db_url, autocommit=True) as c:
+            got = c.execute("SELECT posted_at FROM metatube.publication WHERE post_id = %s", (vid,)).fetchone()[0]
+        assert got == want
+
+
+def test_unregistered_channel_message_is_unchanged(env, capsys):
+    code, out = run(capsys, "write-sidecar", str(env.target), "--from", str(env.draft), "--channel", "UCnot")
+    assert code == 1 and "channel UCnot is not registered" in out["error"]
+    assert "run channel register --profile" in out["error"] and rows(env.db_url) == {}
+    ctx = ctx_of(env, profile="work", channel="UCnot")  # past the CLI's check (another machine unregistered it)
+    try:
+        with pytest.raises(StoreError) as e:
+            store_source.put_sidecar(ctx, KEY, "UCnot", load_sidecar(env.draft), None)
+        assert str(e.value) == "channel UCnot is not registered; run channel register --profile work"
+        with pytest.raises(StoreError) as e:
+            store_source.set_row_video_id(ctx, KEY, "UCnot", OLD)
+        assert str(e.value) == "no sidecar for this video on channel UCnot; write-sidecar --channel UCnot first"
+    finally:
+        ctx.store.close()
+    assert rows(env.db_url) == {}

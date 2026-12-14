@@ -62,6 +62,7 @@ from metatube_helper.ytstudio import (
     playlist_items,
     run_ytstudio,
     update_argv,
+    update_fields,
     video_exists,
 )
 
@@ -375,9 +376,16 @@ def _update_store(a: argparse.Namespace, key, ctx) -> int:
     except ValueError as exc:
         return _error(str(exc))
     r = run_ytstudio(args, _profile())
-    return _emit({"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
-                  "studio_url": f"https://studio.youtube.com/video/{video_id}/edit", "channel": channel},
-                 r.returncode)
+    payload = {"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
+               "studio_url": f"https://studio.youtube.com/video/{video_id}/edit", "channel": channel}
+    if a.execute and r.returncode == 0:  # YouTube has the change: its `applied` revision
+        from metatube_helper.store.source import record_applied
+
+        try:
+            record_applied(ctx, key, channel, update_fields(data))
+        except StoreError as exc:
+            payload["warnings"] = [f"YouTube has the update; recording it in the store failed: {exc}"]
+    return _emit(payload, r.returncode)
 
 
 def cmd_update(a: argparse.Namespace) -> int:
@@ -409,6 +417,7 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
     from types import SimpleNamespace
 
     from metatube_helper.channel import ChannelMismatch
+    from metatube_helper.platforms import youtube
     from metatube_helper.store import source
 
     profile = _profile()
@@ -430,7 +439,7 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
             return _error(f"{target_yaml} cannot be read ({type(exc).__name__}); run write-sidecar")
         if here.get("video_id"):
             return _error(f"{target_yaml} holds a video_id the store's row lacks; run store import first")
-        if source.sidecar_json(here) != sidecar:
+        if not youtube.same_metadata(source.sidecar_json(here), sidecar):
             return _error(f"{target_yaml}: the file differs from its row; run write-sidecar or walker-sync")
     warnings = ["--max does not apply in store mode: one run folder is one upload"] if a.max is not None else []
     if not a.execute and not video.is_file() and stored is not None:  # a dry run downloads nothing

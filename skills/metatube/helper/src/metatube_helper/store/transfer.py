@@ -20,6 +20,7 @@ from ruamel.yaml import YAML, YAMLError
 from metatube_helper.manifest import MANIFEST_NAME, SINGLE_KEY
 from metatube_helper.schema import lint
 from metatube_helper.sidecars import load_sidecar
+from metatube_helper.store import publications
 from metatube_helper.store.keys import YtKey, key_from_path
 from metatube_helper.store.settings import StoreError
 from metatube_helper.store.source import (
@@ -92,11 +93,10 @@ def _all_langs(src: WalkerSource, raw: dict) -> list[str]:
 # -- import ---------------------------------------------------------------------------------------------------------
 
 def _claimed(ctx) -> dict[str, tuple]:
-    """video_id -> (channel, subject, series, episode, lang, run_id, short_number) of every row holding one."""
+    """video_id -> (channel, subject, series, episode, lang, run_id, short_number, status) of every row holding one,
+    replaced (removed) rows included."""
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT video_id, channel_id, subject, series, episode, lang, run_id, short_number "
-                    "FROM metatube.yt_video WHERE video_id IS NOT NULL")
-        return {r[0]: tuple(r[1:]) for r in cur.fetchall()}
+        return publications.claimed(cur)
 
 
 def _same_place(a: tuple, b: tuple) -> bool:
@@ -164,10 +164,13 @@ def plan_import(ctx, folder: Path, src: WalkerSource, channel: str) -> list[Impo
         ch, subj, ser, ep, lang, run_id, short = place
         item = ImportItem("yt_video", _key_text(subj, ser, ep, lang, run_id, short), ch, "insert", what)
         holder = (claimed.get(vid) or planned.get(vid)) if vid else None
-        if holder is not None:
+        if holder is not None and holder[7:] == ("removed",):
+            item.action = "conflict"
+            item.detail = f"video {vid} was replaced by set-video-id --replace-deleted; it cannot be recorded again"
+        elif holder is not None:
             item.action = "unchanged" if _same_place(holder, place) else "conflict"
             if item.action == "conflict":
-                item.detail = f"video {vid} is already recorded for {_key_text(*holder[1:])} on {holder[0]}"
+                item.detail = f"video {vid} is already recorded for {_key_text(*holder[1:7])} on {holder[0]}"
         elif place in places or get_sidecar(ctx, YtKey(*place[1:]), ch) is not None:
             item.action = "conflict"  # a row (or a sidecar file) of this very video holds no id, or another one
             item.detail = f"{what}: the store already has a row for this video without {vid}; run set-video-id"
@@ -304,20 +307,13 @@ def apply_import(ctx, items: list[ImportItem]) -> int:
 
 def _channels(ctx, subject: str, series: str) -> set[str]:
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT channel_id FROM metatube.yt_video WHERE subject = %s AND series = %s UNION "
-                    "SELECT channel_id FROM metatube.yt_pin WHERE subject = %s AND series = %s UNION "
-                    "SELECT channel_id FROM metatube.yt_playlist WHERE subject = %s AND series = %s",
-                    (subject, series) * 3)
-        return {r[0] for r in cur.fetchall()}
+        return publications.accounts_of(cur, subject, series)
 
 
 def _langs(ctx, channel: str, subject: str, series: str) -> set[str]:
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT lang FROM metatube.yt_video WHERE channel_id = %s AND subject = %s AND series = %s "
-                    "AND video_id IS NOT NULL UNION SELECT lang FROM metatube.yt_pin WHERE channel_id = %s "
-                    "AND subject = %s AND series = %s UNION SELECT lang FROM metatube.yt_playlist WHERE "
-                    "channel_id = %s AND subject = %s AND series = %s", (channel, subject, series) * 3)
-        return {r[0] for r in cur.fetchall()}
+        dest = publications.find_destination(cur, channel)
+        return set() if dest is None else publications.langs_of(cur, dest, subject, series)
 
 
 def _sorted(value):
@@ -341,21 +337,18 @@ def _block(ctx, src: WalkerSource, channel: str) -> dict:
         else:
             out.setdefault("languages", {})[lang] = part
     with ctx.store.snapshot() as cur:
-        cur.execute("SELECT lang, episode, short_number, video_id FROM metatube.yt_video WHERE channel_id = %s AND "
-                    "subject = %s AND series = %s AND short_number IS NOT NULL AND video_id IS NOT NULL "
-                    "ORDER BY first_seen_at, id", (channel, subject, series))
-        for lang, episode, n, vid in cur.fetchall():
+        dest = publications.find_destination(cur, channel)
+        posts = [] if dest is None else publications.posts_of(cur, dest, subject, series)
+    for lang, episode, _run_id, n, vid in posts:  # oldest first: a later Short of a number wins
+        if n is not None:
             key = SINGLE_KEY if episode == "" else episode
             out.setdefault("shorts", {}).setdefault(lang, {}).setdefault(key, {})[n] = vid
-        # every id the channel holds, so that one export loses none (`episodes` and `shorts` keep one per place)
-        cur.execute("SELECT lang, episode, run_id, short_number, video_id FROM metatube.yt_video WHERE "
-                    "channel_id = %s AND subject = %s AND series = %s AND video_id IS NOT NULL",
-                    (channel, subject, series))
-        rows = sorted(cur.fetchall(), key=lambda r: (r[0], r[1], r[2], -1 if r[3] is None else r[3], r[4]))
-        for lang, episode, run_id, n, vid in rows:
-            key = SINGLE_KEY if episode == "" else episode
-            out.setdefault("videos", {}).setdefault(lang, {}).setdefault(key, []).append(
-                {"run_id": run_id, "short": n, "video_id": vid})
+    # every id the channel holds, so that one export loses none (`episodes` and `shorts` keep one per place)
+    for lang, episode, run_id, n, vid in sorted(posts, key=lambda r: (r[0], r[1], r[2], -1 if r[3] is None else r[3],
+                                                                         r[4])):
+        key = SINGLE_KEY if episode == "" else episode
+        out.setdefault("videos", {}).setdefault(lang, {}).setdefault(key, []).append(
+            {"run_id": run_id, "short": n, "video_id": vid})
     return out
 
 
