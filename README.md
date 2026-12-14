@@ -234,13 +234,12 @@ See [`examples/walker-series/`](examples/walker-series/).
 When Walker's `config.yaml` has a `store:` block (Walker's shared Postgres and Azure Blob container), a Walker source
 is in store mode. MetaTube then keeps its records in the store, in its own `metatube` schema: each post's metadata
 and id per destination (`publication`, with a revision for each change, beside `destination`, `pin`, `collection`
-and the `publication_*` analytics tables), pins, playlists, and analytics. It also reads the runs Walker synced, so a machine
-that never rendered a run, or pruned its folder, can still draft, update and upload it. The details, and what
+and the `publication_*` analytics tables). It also reads the runs Walker synced, so a machine that never rendered a
+run, or pruned its folder, can still draft, update and upload it. The details, and what
 Walker may rely on, are in [`docs/reference/store-schema.md`](docs/reference/store-schema.md).
 
-- `metatube-helper store status` shows the store, its schemas, the known channels and destinations, and how the container is reached (the SAS days left, or
-  "service principal"); `store migrate` sets up
-  MetaTube's tables.
+- `metatube-helper store status` shows the store, its schemas, the known channels and destinations, and how the
+  container is reached (the SAS days left, or "service principal"); `store migrate` sets up MetaTube's tables.
 - The container is reached in one of two ways, both from the same places Walker reads its other store keys (the
   environment, then Walker's `~/.walker/.env`). With a SAS, `WALKER_BLOB_URL` carries the token
   (`https://<account>.blob.core.windows.net/<container>?<sas>`) and expires with it. With a service principal,

@@ -35,9 +35,9 @@ secret is replaced by `<hidden>` in any message; a failed sign-in says the servi
 ## Who writes what
 
 - Only `metatube-helper` writes the `metatube` schema (`store migrate` creates it).
-- Walker 2.x reads `metatube.publication(subject, series, episode, lang, run_id, post_id, platform, status)`: a run
-  is published when a row of it has `status` `scheduled` or `live` (it finds `publication` with
-  `to_regclass('metatube.publication')`).
+- Walker 2.x reads `metatube.publication(subject, series, episode, lang, run_id, rendition_id, status)`, rows of any
+  platform: a run is published when a row with its natural key has `status` `scheduled` or `live`. It finds
+  `publication` with `to_regclass('metatube.publication')`. These names and meanings hold for as long as `compat` is 2.
 - Walker 1.0.x reads `metatube.yt_video(subject, series, episode, lang, run_id, video_id)`. Since 0003 that name is
   a read-only view over `publication` (below), kept only for it; it is dropped at the next `compat` move.
 - Walker Studio reads every table.
@@ -52,7 +52,7 @@ also sets `compat`). Read it as `SELECT version, compat FROM metatube.schema_ver
 - `version` counts MetaTube's migrations. A migration that only adds (a table, a nullable column, a value of a
   documented set) moves `version` and leaves `compat`.
 - `compat` moves only with a migration that breaks readers: dropping or renaming a table or column, or changing
-  what a value means. It was 1 through MetaTube 1.x's predecessors (0.x) and is **2 since 2.0.0**.
+  what a value means. It was 1 through MetaTube 0.x and is **2 since 2.0.0**.
 - **0002** creates the neutral schema empty, beside `yt_*`, at `(2, 1)`: nothing is moved or dropped and a MetaTube
   0.7.1 keeps working. **0003**, the cutover, moves every row, drops the old tables and sets `(3, 2)`. Pending files
   run in one transaction, so a released MetaTube never leaves a store at `(2, 1)`.
@@ -94,7 +94,8 @@ episode, lang, run_id, short_number, rendition_id)`, unique among rows not `remo
 - `run_id = ''` means "run unknown": an episode imported with a `post_id` whose run is no longer on any machine. It
   may be filled in once. A row with `run_id = ''` never matches Walker's `published()` (Walker asks for a real run
   id).
-- `rendition_id` is null for every upload so far; when set it is 64 lowercase hex characters.
+- `rendition_id` is Walker's rendition id (`walker.store.collect.rendition_id(descriptor)`, 64 lowercase hex
+  characters). Null is the default rendition, which is every row the cutover migrated and every upload so far.
 - A `post_id` is unique per platform (`UNIQUE (platform, post_id)`), including among removed rows.
 - One render may have rows on several destinations.
 
@@ -153,7 +154,7 @@ refuses, with these messages (each starts `metatube: post <post_id> `):
   platform's answer that the old post is gone): `can be removed only by replace-deleted`.
 
 A draft (no post id) is free, except that an update giving it a status other than `draft` raises `metatube: draft
-<publication id> has no post id, so its status stays draft`; on insert the same rule is the constraint
+<publication id> has no post id, so its status stays draft` (while it still has no post id); on insert the same rule is the constraint
 `publication_draft_iff_no_post`. `publication_no_truncate` (`BEFORE TRUNCATE`) refuses `metatube: publication cannot
 be truncated`.
 
@@ -230,8 +231,8 @@ removed or unknown post stays. A reader joins `publication` on `(platform, post_
   `(platform, post_id, source)`: views by traffic source over the last fetch's window; each fetch replaces the
   post's rows.
 - `publication_retention(id, platform, post_id, fetched_at, views_at_fetch, points)`: every fetch kept. `points` is
-  the curve, 100 entries `[[elapsed_ratio, audience_watch_ratio, relative_retention], ...]`; `views_at_fetch` is the
-  sum of the post's `publication_daily.views` when it was fetched.
+  the curve, 100 entries `[[elapsed_ratio, audience_watch_ratio, relative_retention], ...]`; `views_at_fetch` (bigint, null) is the
+  sum of the post's `publication_daily.views` when it was fetched; `points` is jsonb, not null.
 
 ### `metatube.yt_video` (a view, for Walker 1.0.x)
 
@@ -265,7 +266,7 @@ The sidecar is the YAML file MetaTube writes beside a video. It never sits whole
   `tomorrow`, `infinity`) is no time, in `ts_or_null` and in MetaTube's code alike.
 - **Status:** `draft` has no post id; `scheduled` has one and `platform_meta.publish_at` is a time still ahead;
   `live` has one otherwise; `removed` is a post replaced after the platform said it is gone.
-- **Promotion:** a `scheduled` row whose time has passed becomes `live`, in one update at the start of every
+- **Promotion:** a YouTube post's `scheduled` row whose time has passed becomes `live`, in one update at the start of every
   store-mode command (including `walker-status`). It writes no revision. A promotion that fails is not a failure of
   the command: the command's output carries a `store_warnings` list naming it.
 - **`posted_at`** is the upload time, not the go-live time of a scheduled video: the sidecar's `uploaded_at`, else
