@@ -1,9 +1,48 @@
-"""Seed Walker's tables and the container as Walker's sync leaves them (store-schema.md), for the store tests."""
+"""Seed Walker's tables and the container as Walker's sync leaves them (store-schema.md), MetaTube's own migration
+files and publications, for the store tests."""
 
 import hashlib
 from datetime import UTC, datetime
 
 import psycopg
+from psycopg.types.json import Jsonb
+
+from metatube_helper.platforms import youtube
+from metatube_helper.store.rows import migration_files
+
+
+def apply_files(url: str, numbers) -> None:
+    """Execute the named migration files verbatim, in one transaction, as Studio's fixtures do (no runner: each
+    file sets its own version). `apply_files(url, [1])` is a 0.7.1 store."""
+    files = dict(migration_files())
+    with psycopg.connect(url, autocommit=True) as conn, conn.transaction():
+        for n in numbers:
+            conn.execute(files[n].read_text(encoding="utf-8"))
+
+
+def seed_publication(url: str, channel: str, *, subject: str, series: str = "", episode: str = "", lang: str = "en",
+                     run_id: str, short: int | None = None, post_id: str | None = None,
+                     sidecar: dict | None = None) -> int:
+    """One YouTube publication (the store cut over, 0003), its channel's destination made when missing; the sidecar
+    split by the adapter, status and posted_at by its rules. Returns the publication's id."""
+    meta = youtube.split(sidecar or {})
+    status = youtube.status_of(post_id, meta.platform_meta, datetime.now(UTC))
+    with psycopg.connect(url, autocommit=True) as conn, conn.transaction():
+        cur = conn.cursor()
+        cur.execute("INSERT INTO metatube.destination (platform, account_id, title) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (platform, account_id) DO NOTHING", (youtube.NAME, channel, channel))
+        cur.execute("SELECT id FROM metatube.destination WHERE platform = %s AND account_id = %s",
+                    (youtube.NAME, channel))
+        dest = cur.fetchone()[0]
+        cur.execute("INSERT INTO metatube.publication (destination_id, platform, subject, series, episode, lang, "
+                    "run_id, short_number, post_id, url, status, posted_at, title, description, tags, "
+                    "platform_meta) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "RETURNING id",
+                    (dest, youtube.NAME, subject, series, episode, lang, run_id, short, post_id,
+                     youtube.url_of(post_id) if post_id else None, status,
+                     youtube.posted_at_of(meta.platform_meta), meta.title, meta.description, meta.tags,
+                     Jsonb(meta.platform_meta)))
+        return cur.fetchone()[0]
 
 
 def role_of(rel: str) -> str:

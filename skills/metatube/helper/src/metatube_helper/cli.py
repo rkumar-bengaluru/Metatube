@@ -1025,13 +1025,13 @@ def cmd_store_migrate(a: argparse.Namespace) -> int:
     try:
         store = PgStore(_store_settings().db_url)
         try:
-            applied = store.migrate()
+            result = store.migrate()
             version = store.schema("metatube")[0]
         finally:
             store.close()
     except StoreError as exc:
         return _error(str(exc))
-    return _emit({"applied": applied, "version": version})
+    return _emit({**result, "version": version})
 
 
 def _metatube_store():
