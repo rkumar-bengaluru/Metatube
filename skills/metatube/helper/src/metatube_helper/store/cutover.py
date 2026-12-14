@@ -53,6 +53,12 @@ def _videos(cur) -> list[tuple]:
     return cur.fetchall()
 
 
+def _meta(sidecar) -> dict:
+    """A sidecar as a dict; one that is not a JSON object (never written by MetaTube) reads as empty, and notes
+    says how many there are."""
+    return sidecar if isinstance(sidecar, dict) else {}
+
+
 def _orphan_analytics(cur) -> int:
     total = 0
     for a in _ANALYTICS:
@@ -72,10 +78,10 @@ def preview(cur, now: datetime) -> dict:
     each publication's status by the adapter's rule at `now`, plus the rows of run '', Shorts, playlists with no id
     and analytics rows of a video no row holds) and `notes`."""
     before = counts(cur)
-    videos = _videos(cur)
+    videos, orphans = _videos(cur), _orphan_analytics(cur)
     statuses = {s: 0 for s in STATUSES}
     for video_id, _run, _short, sidecar in videos:
-        statuses[youtube.status_of(video_id, {"publish_at": sidecar.get("publish_at")}, now)] += 1
+        statuses[youtube.status_of(video_id, {"publish_at": _meta(sidecar).get("publish_at")}, now)] += 1
     would = {"destination": before["channel"], "publication": before["yt_video"],
              **{f"publication_{s}": n for s, n in statuses.items()},
              "publication_revision": before["yt_video_with_id"], "pin": before["yt_pin"],
@@ -84,26 +90,31 @@ def preview(cur, now: datetime) -> dict:
              "shorts": sum(1 for v in videos if v[2] is not None),
              "collections_without_id": _count(cur, "SELECT count(*) FROM metatube.yt_playlist "
                                                    "WHERE playlist_id IS NULL"),
-             "orphan_analytics": _orphan_analytics(cur)}
-    return {"before": before, "would_become": would, "notes": notes(cur)}
+             "orphan_analytics": orphans}
+    return {"before": before, "would_become": would, "notes": notes(cur, videos, orphans)}
 
 
 def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def notes(cur) -> list[str]:
-    """The awkward rows the cutover keeps, one line each, and only those whose count is not zero."""
-    videos = _videos(cur)
+def notes(cur, videos: list[tuple] | None = None, orphans: int | None = None) -> list[str]:
+    """The awkward rows the cutover keeps, one line each, and only those whose count is not zero. `videos` and
+    `orphans` are `preview`'s own reads, passed on so the rows are scanned once."""
+    videos = _videos(cur) if videos is None else videos
+    orphans = _orphan_analytics(cur) if orphans is None else orphans
+    unknown = sum(1 for v in videos if v[1] == "")
+    not_object = sum(1 for *_, sc in videos if not isinstance(sc, dict))
+    videos = [(vid, run, short, sc) for vid, run, short, sc in videos if isinstance(sc, dict)]
     other_id = sum(1 for vid, _r, _s, sc in videos if sc.get("video_id") is not None and sc["video_id"] != vid)
     bad_publish = sum(1 for *_, sc in videos if "publish_at" in sc and youtube.offset_time(sc["publish_at"]) is None)
     bad_upload = sum(1 for *_, sc in videos if "uploaded_at" in sc and youtube.offset_time(sc["uploaded_at"]) is None)
     wrong_type = sum(1 for *_, sc in videos for k in youtube.MOVED
                      if k in sc and getattr(youtube.split({k: sc[k]}), k) is None)
     no_id = _count(cur, "SELECT count(*) FROM metatube.yt_playlist WHERE playlist_id IS NULL")
-    orphans = _orphan_analytics(cur)
-    unknown = sum(1 for v in videos if v[1] == "")
     lines = [
+        (not_object, _plural(not_object, "sidecar is", "sidecars are") + " not a JSON object, which the cutover cannot "
+                    "split; fix it before store migrate"),
         (other_id, _plural(other_id, "sidecar names", "sidecars name") + " a video_id other than its row's; the row's "
                    "id is kept"),
         (bad_publish, _plural(bad_publish, "publish_at is", "publish_at values are") + " not a time with an offset; "

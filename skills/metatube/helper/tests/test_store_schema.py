@@ -281,6 +281,11 @@ def test_compat_1_says_migrate(pg_url):
         s.close()
 
 
+def test_compat_1_past_the_cutover_says_update():
+    why, step = metatube_problem((3, 1))  # impossible: migrate would refuse it, so migrate is not the answer
+    assert step.startswith("update MetaTube") and "compat 1" in why
+
+
 @pytest.mark.docker
 def test_compat_below_one_also_says_update(store, pg_url):
     migrate_walker(pg_url)

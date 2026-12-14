@@ -346,6 +346,8 @@ def test_dry_run_takes_no_lock_and_changes_nothing(pg_url):
             started = time.monotonic()
             preview = s.preview()
             assert time.monotonic() - started < 5
+            # the evidence of no lock is that preview returned while B's write is open; pg_locks can only show
+            # that nothing is held after it returns
             pid = s.open().info.backend_pid
             assert _q(pg_url, "SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'relation'",
                       (pid,)) == [(0,)]
@@ -391,6 +393,19 @@ def test_notes_name_a_sidecar_id_the_row_overrides(pg_url):
     assert _q(pg_url, "SELECT post_id, platform_meta ? 'video_id' FROM metatube.publication "
                       "WHERE episode = 'ep1' AND short_number IS NULL ORDER BY destination_id") == [
         ("vidA1", False), ("vidB1", False)]
+
+
+@pytest.mark.docker
+def test_notes_name_a_sidecar_that_is_not_an_object(pg_url):
+    seed_v1(pg_url)
+    _q(pg_url, "UPDATE metatube.yt_video SET sidecar = '\"text\"' WHERE video_id = 'vidT'")
+    s = PgStore(pg_url)
+    try:
+        preview = s.preview()["cutover"]
+    finally:
+        s.close()
+    assert any("not a JSON object" in line for line in preview["notes"])
+    assert preview["would_become"]["publication_live"] == len(V1_LIVE)
 
 
 def _pin_trigger(url, when: str, body: str, each: str = "ROW"):

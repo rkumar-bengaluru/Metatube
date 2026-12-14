@@ -57,7 +57,7 @@ def metatube_problem(found: tuple[int, int] | None) -> tuple[str, str] | None:
     if found is None:
         return "the metatube schema is missing", MIGRATE
     version, compat = found
-    if compat == 1:
+    if compat == 1 and version < CUTOVER:
         return "the metatube schema is from before MetaTube 2.0's cutover (compat 1)", MIGRATE
     if compat != COMPAT:
         return (f"the metatube schema is compat {compat}, this MetaTube reads compat {COMPAT}",
