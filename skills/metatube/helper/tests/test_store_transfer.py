@@ -16,6 +16,7 @@ from metatube_helper.platforms import Metadata, youtube
 from metatube_helper.store.rows import PgStore
 from metatube_helper.store.transfer import HEADER
 from metatube_helper.ytstudio import RunResult
+from store_seed import remove_publication as remove
 from store_seed import seed_v1
 from test_store_mode import R1, R2, eps_home, row, source, write_p
 
@@ -92,13 +93,6 @@ def videos(db_url):
             "WHERE p.status <> 'removed'").fetchall()
     return {(ch, ep, lang, run_id, n): (vid, youtube.join(Metadata(title, desc, tags, meta), None))
             for ch, ep, lang, run_id, n, vid, title, desc, tags, meta in rows}
-
-
-def remove(db_url, post_id):
-    """Mark a publication removed, as replace-deleted does."""
-    with psycopg.connect(db_url, autocommit=True) as c, c.transaction():
-        c.execute("SELECT set_config('metatube.remove_post_id', %s, true)", (post_id,))
-        c.execute("UPDATE metatube.publication SET status = 'removed' WHERE post_id = %s", (post_id,))
 
 
 def test_import_dry_run_writes_nothing(env, capsys):
@@ -478,3 +472,38 @@ def test_walker_sync_ignores_key_order_and_null_video_id(env, capsys):
     out = run(capsys, "walker-sync", str(env.src))[1]
     assert out["differences"] == [], out
     assert {i["action"] for i in run(capsys, "store", "import", str(env.src))[1]["items"]} == {"unchanged"}
+
+
+@pytest.mark.parametrize("meanwhile", ["pin", "playlist"])
+def test_import_refuses_a_pin_or_playlist_written_meanwhile(env, capsys, monkeypatch, meanwhile):
+    """A pin or playlist another writer records between the plan and its apply fails the whole import: nothing is
+    written (0.7.1's INSERT did the same)."""
+    from metatube_helper.store import transfer
+
+    m = load_manifest(env.src)
+    m.episodes["ep1"].pin_run = R1
+    save_manifest(env.src, m)
+    plan = transfer.plan_import
+
+    def plan_then_write(ctx, *a, **k):
+        items = plan(ctx, *a, **k)
+        with psycopg.connect(env.db_url, autocommit=True) as c:
+            c.execute("INSERT INTO metatube.destination (platform, account_id, title) VALUES ('youtube', 'UCa', 'A')")
+            dest = c.execute("SELECT id FROM metatube.destination").fetchone()[0]
+            if meanwhile == "pin":
+                c.execute("INSERT INTO metatube.pin (destination_id, subject, series, episode, lang, pin_run) "
+                          "VALUES (%s, 'myrepo', 'cube-gs', 'ep1', 'en', %s)", (dest, R2))
+            else:
+                c.execute("INSERT INTO metatube.collection (destination_id, platform, subject, series, lang, kind, "
+                          "platform_id, title, description) VALUES (%s, 'youtube', 'myrepo', 'cube-gs', 'en', "
+                          "'shorts', 'PLx', 'other', '')", (dest,))
+        return items
+
+    monkeypatch.setattr(transfer, "plan_import", plan_then_write)
+    code, out = run(capsys, "store", "import", str(env.src), "--execute")
+    assert code == 1 and "recorded meanwhile" in out["error"] and "nothing was imported" in out["error"]
+    assert videos(env.db_url) == {}
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM metatube.pin").fetchone()[0] == (1 if meanwhile == "pin" else 0)
+        assert c.execute("SELECT platform_id FROM metatube.collection").fetchall() == (
+            [] if meanwhile == "pin" else [("PLx",)])

@@ -289,10 +289,10 @@ def apply_import(ctx, items: list[ImportItem]) -> int:
                     publications.insert(cur, dests[place[0]], YtKey(*place[1:]), sidecar, vid)
                 elif i.table == "yt_pin":
                     ch, *pin = i.row
-                    publications.save_pin(cur, dests[ch], *pin)
+                    publications.insert_pin(cur, dests[ch], *pin)
                 else:
                     ch, *collection = i.row
-                    publications.save_collection(cur, dests[ch], *collection)
+                    publications.insert_collection(cur, dests[ch], *collection)
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
     return len(todo)

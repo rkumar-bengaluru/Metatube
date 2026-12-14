@@ -268,6 +268,30 @@ def collection_holding(cur, platform_id: str, platform: str = youtube.NAME) -> t
     return cur.fetchone()
 
 
+def insert_pin(cur, dest: int, subject: str, series: str, episode: str, lang: str, pin_run: str | None,
+               blank_caption: bool) -> None:
+    """Insert an episode's pin (store import inserts only): one already there refuses, never overwritten."""
+    cur.execute("INSERT INTO metatube.pin (destination_id, subject, series, episode, lang, pin_run, blank_caption) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                (dest, subject, series, episode, lang, pin_run, bool(blank_caption)))
+    if cur.rowcount == 0:
+        raise StoreError(f"a pin of {subject}/{series or '-'}/{episode or '-'}/{lang} was recorded meanwhile; "
+                         f"nothing was imported; run store import again")
+
+
+def insert_collection(cur, dest: int, subject: str, series: str, lang: str, kind: str, platform_id: str | None,
+                      title: str, description: str, privacy: str | None, added: list[str]) -> None:
+    """Insert a playlist (store import inserts only): one already there, of this key or this playlist id, refuses."""
+    cur.execute("INSERT INTO metatube.collection (destination_id, platform, subject, series, lang, kind, platform_id, "
+                "title, description, platform_meta, added) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT DO NOTHING",
+                (dest, youtube.NAME, subject, series, lang, kind, platform_id, title, description,
+                 _jsonb({"privacy": privacy}), _jsonb(list(added))))
+    if cur.rowcount == 0:
+        raise StoreError(f"a {kind} playlist of {subject}/{series or '-'}/{lang} (or playlist {platform_id}) was "
+                         f"recorded meanwhile; nothing was imported; run store import again")
+
+
 # -- promotion ------------------------------------------------------------------------------------------------------
 
 def promote_due(store) -> int:

@@ -162,6 +162,13 @@ def seed_publication(url: str, channel: str, *, subject: str, series: str = "", 
         return cur.fetchone()[0]
 
 
+def remove_publication(url: str, post_id: str) -> None:
+    """Mark a publication removed, as replace-deleted does."""
+    with psycopg.connect(url, autocommit=True) as conn, conn.transaction():
+        conn.execute("SELECT set_config('metatube.remove_post_id', %s, true)", (post_id,))
+        conn.execute("UPDATE metatube.publication SET status = 'removed' WHERE post_id = %s", (post_id,))
+
+
 def role_of(rel: str) -> str:
     if rel.startswith("video/shorts/"):
         return "short" if rel.endswith(".mp4") else "short_srt"

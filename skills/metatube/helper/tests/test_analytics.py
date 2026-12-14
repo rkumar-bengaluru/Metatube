@@ -10,6 +10,7 @@ from metatube_helper import cli, ytstudio
 from metatube_helper.config import Config, save_config
 from metatube_helper.store.analytics import DAILY_METRICS, daily_argv, daily_start, parse_daily, parse_traffic
 from metatube_helper.ytstudio import RunResult
+from store_seed import remove_publication as remove
 from store_seed import seed_publication
 from test_store_mode import R1, R2, row, source
 
@@ -197,13 +198,6 @@ def test_published_update_refused_is_a_plain_error(env, capsys, monkeypatch):
     assert "permission denied" not in v["detail"]  # plain_error names the class, never the server's message
 
 
-def remove(db_url, post_id):
-    """Mark a publication removed, as replace-deleted does."""
-    with psycopg.connect(db_url, autocommit=True) as c, c.transaction():
-        c.execute("SELECT set_config('metatube.remove_post_id', %s, true)", (post_id,))
-        c.execute("UPDATE metatube.publication SET status = 'removed' WHERE post_id = %s", (post_id,))
-
-
 @pytest.mark.docker
 def test_analytics_keyed_by_post(env, capsys):
     row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar={"title": "t"})
@@ -252,10 +246,12 @@ def test_scheduled_post_fetched(env, capsys):
 
 
 @pytest.mark.docker
-def test_bare_date_uploaded_at_is_not_stored(env, capsys):
+def test_bare_date_uploaded_at_asks_youtube_for_the_time(env, capsys):
     row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar={"title": "t", "uploaded_at": "2026-12-03"})
     assert run(capsys, "analytics", str(env.src))[0] == 0
-    assert not [c for c in env.yt.calls if c[:2] == ["videos", "show"]]
+    assert [c for c in env.yt.calls if c[:2] == ["videos", "show"]] == [
+        ["videos", "show", "-o", "json", "--", "abcDEF12345"]]
     daily = [c for c in env.yt.calls if "day" in c]
-    assert daily[0][daily[0].index("-s") + 1] == "2026-12-03"  # the day is used
-    assert table(env.db_url, "SELECT posted_at FROM metatube.publication") == [(None,)]  # no time to store
+    assert daily[0][daily[0].index("-s") + 1] == "2026-12-03"  # the sidecar's day sets the window
+    assert table(env.db_url, "SELECT posted_at FROM metatube.publication") == [
+        (datetime(2026, 12, 1, 9, tzinfo=UTC),)]  # YouTube's time fills posted_at

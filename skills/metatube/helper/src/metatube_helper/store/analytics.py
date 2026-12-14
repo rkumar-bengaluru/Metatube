@@ -126,23 +126,24 @@ def _day(value) -> date | None:
 
 
 def _published(ctx, row: dict, run, profile) -> date | None:
-    """The row's publish day; from the sidecar's `uploaded_at`, else from YouTube, when the row has none. The time is
-    stored in `posted_at` only when it has an offset (a bare date gives the day, nothing to store)."""
+    """The row's publish day, when the row has no `posted_at`: the sidecar's `uploaded_at`, else YouTube's. The time
+    stored in `posted_at` needs an offset: the sidecar's when it has one, else YouTube's (a bare-date `uploaded_at`
+    still gives the day)."""
     if row["published_at"] is not None:
         return _day(row["published_at"])
     found = (row["sidecar"] or {}).get("uploaded_at")
-    when = found if _day(found) else None
-    if when is None:
+    day, stamp = _day(found), youtube.offset_time(found)
+    if stamp is None:
         from metatube_helper.ytstudio import _json_of
 
         r = run(["videos", "show", "-o", "json", "--", row["video_id"]], profile)
+        when = None
         if r.returncode == 0:
             try:
                 when = _json_of(r.stdout).get("published_at")
             except ValueError:
                 when = None
-    day = _day(when)
-    stamp = youtube.offset_time(when)
+        day, stamp = day or _day(when), youtube.offset_time(when)
     if day is None or stamp is None:
         return day
     import psycopg
