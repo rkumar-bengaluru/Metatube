@@ -251,8 +251,13 @@ step), 10 step 3, 13 ("MetaTube's cutover is read as `metatube.publication` exis
     `DROP`s at the end take ACCESS EXCLUSIVE anyway.
     *Why not REPEATABLE READ:* it gives one snapshot but does not stop a write committed after it, which the drop
     would then destroy. SERIALIZABLE does not cover DDL.
-    A writer holding a lock past 30 s makes the migrate fail with `lock_not_available` (55P03). `migrate` reports
-    "another MetaTube is writing to the store; try again". The dry run takes the same locks (and ACCESS EXCLUSIVE on
+    `lock_timeout` bounds each lock request, not the whole migration: the seven table locks and the `DROP`s' ACCESS
+    EXCLUSIVE can each wait up to 30 s, and while a `DROP` waits, new readers of that table queue behind it. A lock
+    not granted in time fails with `lock_not_available` (55P03). `LOCK TABLE` with a list takes its locks one table
+    at a time, so a 0.7.1 transaction that holds `channel` or `yt_video` and then waits on `yt_daily` can deadlock
+    with the migrate; Postgres then aborts one side with `deadlock_detected` (40P01) after `deadlock_timeout`.
+    `migrate` maps both 55P03 and 40P01 to "another MetaTube is writing to the store; try again"; the store is left
+    as it was. The dry run takes the same locks (and ACCESS EXCLUSIVE on
     `yt_*` from the drops) until its rollback, under the same timeout. Say so in its output (`"locked": "yt_* for
     the dry run's length"`).
     0002 is idempotent by the version check, not by `IF NOT EXISTS`. A store where `metatube.publication` exists at
@@ -375,7 +380,8 @@ Also `youtube.PUBLISH_AT_RE` (the regex of Decision 5, a module constant Task 2'
 `def test_status_reads_only_explicit_offsets(): assert [youtube.status_of("v", {"publish_at": c}, now) for c in
 PUBLISH_AT_CASES] == ["live", "scheduled", "scheduled", "scheduled", "live", "live", "live", "live", "live", "live"]`.
 
-- [ ] **Step 3:** Write the two modules. `status_of` checks `PUBLISH_AT_RE`, then parses with
+- [ ] **Step 3:** Write the two modules. `status_of` checks `PUBLISH_AT_RE.fullmatch` (never `match`/`search`: `$` also matches before a trailing
+  newline), then parses with
   `datetime.fromisoformat` (a `Z` read as `+00:00`); anything else counts as absent.
 - [ ] **Step 4:** Same command: PASS; `uv run pytest -q` stays green.
 - [ ] **Step 5:** Commit `platforms: the YouTube adapter (sidecar split and join, status, url)`.
@@ -463,7 +469,8 @@ def test_channels_are_youtube_destinations(store)        # register_destination(
     (before any DDL). It then moves, in this order, into the tables of Decision 3: destinations; publications `ORDER BY yt_video.id` (ids
     follow the old order); `cutover` revisions; pins; collections; analytics; the count check; drops of `yt_*`,
     `channel`, `yt_video_guard()`, `yt_video_no_truncate()`; then the view `metatube.yt_video` (Decision 2) and the
-    triggers. `migrate` maps SQLSTATE 55P03 to `StoreError("another MetaTube is writing to the store; try again")`. The split is
+    triggers. `migrate` maps SQLSTATE 55P03 and 40P01 to `StoreError("another MetaTube is writing to the store; try
+    again")`. The split is
     Decision 4 in SQL: `jsonb_typeof` decides whether `title`, `description`, `tags` move; `platform_meta` =
     `sidecar - 'video_id'` minus the moved keys. Status is Decision 5 with `ts_or_null(sidecar->>'publish_at') >
     now()`.
@@ -489,6 +496,7 @@ def test_yt_video_view_is_read_only(pg_url)       # INSERT INTO metatube.yt_vide
 def test_walker_1_0_1_query_reads_the_view(pg_url)  # Walker 1.0.1's exact SQL (`SELECT 1 FROM metatube.yt_video WHERE subject = %s ... AND video_id IS NOT NULL LIMIT 1`) finds a live and a scheduled run, not a draft's or a removed one's
 def test_write_in_flight_is_not_lost(pg_url)      # seed_v1; connection B (0.7.1's SQL) opens a transaction, UPDATEs a posted row's sidecar title and upserts a yt_daily row, does not commit; migrate() in a thread blocks (still running after 1 s); B commits; migrate finishes; the new title is publication.title and the daily row is in publication_daily
 def test_lock_timeout_says_try_again(pg_url)      # B holds the transaction past the timeout (lock_timeout patched to 1 s for the test): StoreError "another MetaTube is writing", schema still (1, 1)
+def test_deadlock_says_try_again(pg_url)          # B locks yt_retention, ..., channel in reverse order (one LOCK each) while migrate locks in order, deadlock_timeout patched low: if migrate is the side aborted, StoreError "another MetaTube is writing" and schema still (1, 1); otherwise B gets 40P01 and migrate completes; either way no row is lost
 def test_every_row_accounted_for(pg_url)          # seed_v1; migrate()["cutover"]: after["destination"] == before["channel"], publication == yt_video, publication_revision == yt_video_with_id, pin == yt_pin, collection == yt_playlist, each analytics table equal
 def test_rows_map_column_by_column(pg_url)        # for every seeded yt_video row: same key, platform 'youtube', post_id == video_id, url, rendition_id IS NULL, posted_at == published_at, created_at == first_seen_at, youtube.join(row) equals the old sidecar except a None video_id
 def test_status_from_video_id_and_publish_at(pg_url)  # draft / scheduled / live as seeded; none 'removed'
@@ -635,8 +643,9 @@ def test_store_status_on_a_compat_1_store(walker_dir_with, pg_url, capsys)  # ap
   a `publication` row of that run and Short (any destination, `platform = 'youtube'`, `status <> 'removed'`) has
   `post_id` equal to the file's `video_id`, and the joined sidecar equals `sidecar_json(load_sidecar(file))` with
   `video_id` left out of both. SKILL.md, one paragraph under **Shared store**: "after updating to 2.0.0 run `store
-  migrate --dry-run`, then `store migrate`, once per store, before Walker Studio 1.1; it waits for (at most 30 s)
-  and then blocks other MetaTube writes while it runs. A machine still on 0.7.1 then refuses every store command, and
+  migrate --dry-run`, then `store migrate`, once per store, before Walker Studio 1.1; it waits for MetaTube
+  writes in flight (up to 30 s for each lock it takes; readers may queue behind its last step) and then blocks other
+  MetaTube writes while it runs; if it cannot get its locks it says to try again and changes nothing. A machine still on 0.7.1 then refuses every store command, and
   its `store status` says the store refused a read: update it to 2.0.0." README's store paragraph (line ~236)
   names the new tables; the roadmap gets `- [x] Platform-neutral publishing; YouTube as its first adapter (2.0.0)`.
   Version 2.0.0 in both files.
