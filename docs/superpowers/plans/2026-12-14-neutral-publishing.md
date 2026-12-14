@@ -8,8 +8,10 @@ transaction (the cutover), MetaTube becomes the only writer of the new tables, a
 adapter. Walker Studio reads the new tables in its untagged 1.1.0.
 
 **Architecture:** Two migrations:
-- `0002_neutral_schema.sql` creates the neutral tables, empty, beside `yt_*`. Compat stays 1, so 0.7.1 keeps working.
-- `0003_cutover.sql` locks `yt_*`, copies every row, checks the counts, drops the old tables, leaves a read-only
+- `0002_neutral_schema.sql` creates the neutral tables that no other tool reads (destination, pin, collection,
+  analytics) and `ts_or_null`, empty, beside `yt_*`. Compat stays 1, so 0.7.1 keeps working.
+- `0003_cutover.sql` locks `yt_*`, creates `publication` and `publication_revision` (the tables Walker and Studio
+  read), copies every row, checks the counts, drops the old tables, leaves a read-only
   `yt_video` view and moves `metatube.schema_version` to `(3, 2)`.
 
 `PgStore.migrate` runs every pending file in one transaction under the existing advisory lock, so a 0.7.1 store takes
@@ -62,8 +64,9 @@ Contracts:
   runs the test files it names; the whole suite is green from Task 5 on and stays green.
 - **No commit destroys data.** 0002 only creates. 0003, written whole in Task 3, is the only file that moves or
   drops. A store migrated at any commit can always be migrated forward to the same end state (Task 3 tests it).
-  Never migrate a real store (local or Azure) from the branch between Task 2 and Task 3. At `(2, 1)` the empty
-  `publication` exists, and Walker 2.0 reads it instead of `yt_video`. Only test databases are migrated there.
+  `metatube.publication` is created only inside 0003. Walker reads the cutover as "`publication` exists" (§13),
+  so a store at `(2, 1)` looks to Walker and Studio exactly like one before the cutover, and is harmless. As belt and
+  braces, still migrate only test databases from the branch between Task 2 and Task 3.
 - **Every migration file sets its own version** (`UPDATE metatube.schema_version SET version = N` at its end; 0003
   also sets `compat = 2`). Verbatim copies applied by another tool (Studio's fixtures) then leave the right row. The
   runner's own update after the last file stays and is harmless.
@@ -115,7 +118,10 @@ Contracts:
      - Walker 1.0.1's query names `subject … run_id`, so the planner serves the view through `publication_run` and
        applies the platform and status filter to those few rows (Task 3 checks the plan).
 
-3. **The schema.** 0002 creates all of this; this DDL is the contract Task 6 documents.
+3. **The schema.** This DDL is the contract Task 6 documents. 0002 creates `destination`, `pin`, `collection` and
+   the three analytics tables, which no other tool reads. 0003 creates `publication` and `publication_revision`,
+   with their indexes, guard and revision triggers, inside the cutover transaction and before the moves. So
+   `metatube.publication` exists only once the cutover has committed.
 
    ```sql
    CREATE TABLE metatube.destination (
@@ -299,9 +305,8 @@ Contracts:
       - It dates when YouTube got the change. That is what spec §8 wants revisions for: reading analytics against
         them. `edited` dates MetaTube's decision.
     - **`cutover`:** 0003 writes one per migrated row that has a post id. `at` = `sidecar_updated_at`, `by` =
-      `'metatube 0003 cutover'` written literally, and `changed` = `'{}'`. 0003 runs `ALTER TABLE
-      metatube.publication DISABLE TRIGGER publication_revise` before its inserts and `ENABLE` after, so the moved
-      rows write no `posted`. It disables that trigger by name, never `ALL`. `PgStore.migrate` runs the files on its
+      `'metatube 0003 cutover'` written literally, and `changed` = `'{}'`. 0003 creates the `publication_revise`
+      trigger after its moves, so the moved rows write no `posted`. `PgStore.migrate` runs the files on its
       own connection's `conn.transaction()`, not `PgStore.transaction()`, so `metatube.by` is not set during a
       migration. Nothing overrides the cutover's `by`.
     - **`by`:** `coalesce(nullif(current_setting('metatube.by', true), ''), session_user)`.
@@ -349,8 +354,8 @@ Contracts:
         left as it was.
     - **Idempotence and refusals:**
       - 0003 is idempotent by the version check, not by `IF NOT EXISTS`.
-      - A store where a `metatube.publication` of another shape exists below version 2 fails on 0002's `CREATE
-        TABLE`, rolls back, and is reported with its SQLSTATE class.
+      - A store where a `metatube.publication` already exists before the cutover (made by hand) fails on 0003's
+        `CREATE TABLE`, rolls back, and is reported with its SQLSTATE class.
     - **The count check:** inside 0003, before the drops, a `DO` block compares counts. It checks destinations =
       channels, publications = `yt_video` rows, `cutover` revisions = rows with a video id, pins, collections, and
       each analytics table. A difference raises `metatube cutover: <table> has <n> rows, expected <m>`, and nothing is
@@ -444,8 +449,10 @@ Contracts:
 
 - `skills/metatube/helper/src/metatube_helper/platforms/__init__.py` (new): the `Platform` protocol, `Metadata`, `get`.
 - `.../platforms/youtube.py` (new): the YouTube adapter.
-- `.../store/migrations/0002_neutral_schema.sql` (new): the neutral DDL, functions, triggers, `version = 2`.
-- `.../store/migrations/0003_cutover.sql` (new): the lock, the moves, the count check, the drops, the view, `(3, 2)`.
+- `.../store/migrations/0002_neutral_schema.sql` (new): `destination`, `pin`, `collection`, the analytics tables,
+  `ts_or_null`, `version = 2`.
+- `.../store/migrations/0003_cutover.sql` (new): the lock, `publication` and `publication_revision` with their
+  indexes and triggers, the moves, the count check, the drops, the view, `(3, 2)`.
 - `.../store/rows.py`: `COMPAT` 2, `metatube_problem`, `migrate(lock_timeout)` (one transaction, the lift, the
   counts), `preview()`, destinations, `metatube.by`, and `plain_error` for composite keys and the new messages.
 - `.../store/cutover.py` (new): `counts(cur)`, `preview(cur)`, `notes(cur)`, read-only SQL plus Python's status rule.
@@ -533,9 +540,10 @@ def test_post_gone_maps_video_exists(monkeypatch)   # video_exists False -> True
 ### Task 2: Migration 0002 (the neutral schema), the version rule, destinations
 
 **Files:**
-- Create: `skills/metatube/helper/src/metatube_helper/store/migrations/0002_neutral_schema.sql`. It holds Decision 3's
-  DDL, `ts_or_null`, the triggers, and `UPDATE metatube.schema_version SET version = 2, applied_at = now()` (compat
-  stays 1). It locks, moves and drops nothing.
+- Create: `skills/metatube/helper/src/metatube_helper/store/migrations/0002_neutral_schema.sql`. It holds Decision
+  3's DDL for `destination`, `pin`, `collection` and the analytics tables, plus `ts_or_null`, and ends with `UPDATE
+  metatube.schema_version SET version = 2, applied_at = now()` (compat stays 1). It does not create `publication` or
+  `publication_revision`, and it locks, moves and drops nothing.
 - Modify: `.../store/rows.py`, `.../channel.py` (`ensure_registered` through `store.destinations`)
 - Test: `skills/metatube/helper/tests/test_store_schema.py` (ported), `tests/store_seed.py`
 
@@ -544,17 +552,6 @@ def test_post_gone_maps_video_exists(monkeypatch)   # video_exists False -> True
 - Produces:
   - **SQL in 0002:**
     - `metatube.ts_or_null(text) RETURNS timestamptz` (Decision 5; `IMMUTABLE` not claimed).
-    - `metatube.publication_guard()`, `BEFORE UPDATE OR DELETE`. On `OLD.post_id IS NOT NULL` it refuses:
-      - a delete;
-      - any change of `post_id`, `destination_id`, `platform`, `subject`, `series`, `episode`, `lang`,
-        `short_number` or `rendition_id`;
-      - a `run_id` change, unless it was `''`;
-      - any update of a row whose `OLD.status = 'removed'`;
-      - `NEW.status = 'removed'`, unless `current_setting('metatube.remove_post_id', true) = OLD.post_id`.
-
-      On a draft it refuses only `NEW.status <> 'draft'` while `NEW.post_id IS NULL`. Messages are Decision 12's.
-    - `publication_no_truncate`, `publication_revise()` (Decision 10), and `publication_revision_frozen()`
-      (refuses update, delete and truncate).
   - **The version rule in `rows.py`:**
     - `rows.COMPAT = 2`, `NEEDS = 3` once Task 3 adds 0003 (2 in this task).
     - `metatube_problem(found)`: None at `(>= NEEDS, 2)`; compat 1 -> `("the metatube schema is from before
@@ -579,31 +576,18 @@ def test_post_gone_maps_video_exists(monkeypatch)   # video_exists False -> True
     - `seed_publication(url, channel, *, subject, series="", episode="", lang="en", run_id, short=None, post_id=None,
       sidecar=None) -> int`.
 
-- [ ] **Step 1: Write the failing tests.** The `yt_video` guard tests are ported to `publication`, not dropped. Here
-  the store fixture is migrated through 0002 only, so the store is `(2, 1)` with empty neutral tables.
+- [ ] **Step 1: Write the failing tests.** Here the store fixture is migrated through 0002 only, so the store is `(2,
+  1)` with empty neutral tables and no `publication`. The `yt_video` guard tests are ported to `publication` in Task 3,
+  not dropped.
 
 ```python
 def test_needs_counts_the_migration_files(): assert NEEDS == 2           # 3 after Task 3
-def test_0002_creates_beside_yt(pg_url)                  # apply_files [1]; migrate()["applied"] == [2]; schema == (2, 1); yt_video is still a table; publication, destination, pin, collection, publication_* exist and are empty
+def test_0002_creates_beside_yt(pg_url)                  # apply_files [1]; migrate()["applied"] == [2]; schema == (2, 1); yt_video is still a table; destination, pin, collection, publication_daily/_traffic/_retention exist and are empty; to_regclass('metatube.publication') and to_regclass('metatube.publication_revision') are NULL (Walker and Studio see a store before the cutover)
 def test_0_7_1_still_works_at_2_1(pg_url)                # at (2, 1): 0.7.1's metatube_problem (COMPAT 1, NEEDS 1, copied into the test as it was) returns None; an INSERT into yt_video with 0.7.1's SQL succeeds
-def test_post_id_never_changes_or_goes(store)            # UPDATE post_id -> "metatube: post <id> cannot be changed or removed"; DELETE -> "... cannot be deleted"
-def test_draft_is_free_but_stays_a_draft(store)          # a row without post_id: update title, delete: allowed; UPDATE status 'live' -> "metatube: draft <id> has no post id, so its status stays draft"; an INSERT of a draft with status 'live' -> plain_error's publication_draft_iff_no_post sentence
-def test_publication_cannot_be_truncated(store)
-def test_key_cannot_move(store)                          # destination, subject, series, episode, lang, short_number, rendition_id each refused
-def test_unknown_run_may_be_filled_once(store)
-def test_removed_only_with_setting_and_then_frozen(store) # status 'removed' refused; with set_config('metatube.remove_post_id', id, true) allowed; any later UPDATE refused
-def test_key_unique_among_rows_not_removed(store)        # a second live row of the key -> UniqueViolation; after the first is removed, allowed
-def test_post_id_unique_per_platform(store)
-def test_rendition_id_must_be_a_sha256(store)
-def test_revision_kinds_and_changed(store)               # insert draft: 0 revisions; one UPDATE setting post_id and title: exactly 1 'posted', changed == []; title only: 'edited', changed == ['title']; platform_meta.privacy only: one 'edited', changed == ['platform_meta']; title + platform_meta in one UPDATE: one 'edited', changed == ['title', 'platform_meta']; posted_at only, url only: none
-def test_promotion_writes_no_revision(store)             # a scheduled row set to 'live': revision count unchanged
-def test_revision_by(store)                              # through PgStore.transaction(): by == rows.BY; then, on that same session, whose metatube.by was defined and now reads '', an autocommit UPDATE of description: by == session_user (the nullif), never ''
-def test_revisions_are_append_only(store)                # UPDATE, DELETE, TRUNCATE on publication_revision refused; INSERT allowed
 def test_times_python_and_sql_agree(store)               # for c in youtube.TIME_CASES: SELECT metatube.ts_or_null(c) == youtube.offset_time(c) (both None, or equal instants); again under SET TimeZone = 'Asia/Kolkata'
 def test_compat_1_says_migrate(pg_url)                   # apply_files [1]; metatube_problem(schema) step == MIGRATE
 def test_compat_3_says_update(store, pg_url)
 def test_two_migrates_at_once_apply_each_file_once(pg_url)  # the existing test, now [1, 2] and []
-def test_unique_post_id_becomes_plain_message(store)
 def test_deadlock_and_lock_timeout_map_to_try_again()    # unit, no database: plain_error(psycopg.errors.DeadlockDetected()) and (LockNotAvailable()) -> "another MetaTube is writing to the store; try again"
 def test_register_destination_upserts_title(store)
 def test_channels_are_youtube_destinations(store)        # register_destination('linkedin', ...) is not in channels()
@@ -613,21 +597,36 @@ def test_channels_are_youtube_destinations(store)        # register_destination(
 - [ ] **Step 3:** Write 0002. Change `rows.py` (`migrate` per Decision 11, `lock_timeout` set from Python) and
   `channel.ensure_registered`.
 - [ ] **Step 4:** Same command: PASS.
-- [ ] **Step 5:** Commit `store: migration 0002, the neutral schema beside yt_* (compat 1)`.
+- [ ] **Step 5:** Commit `store: migration 0002, the unread neutral tables beside yt_* (compat 1)`.
 
 ### Task 3: Migration 0003 (the cutover), its check, the dry run
 
 **Files:**
 - Create: `.../store/migrations/0003_cutover.sql` (written whole here), `.../store/cutover.py`
 - Modify: `.../store/rows.py` (`NEEDS` 3, `preview()`), `.../cli.py` (`cmd_store_migrate`, `--dry-run`)
+- Test also: `skills/metatube/helper/tests/test_store_schema.py` gets the `publication` guard and revision tests
+  (moved from Task 2's plan, run on a store at `(3, 2)`)
 - Test: `skills/metatube/helper/tests/test_store_cutover.py`, `tests/store_seed.py` (`seed_v1`, `fingerprint`)
 
 **Interfaces:**
-- Consumes: Task 2's tables, `ts_or_null`, `publication_revise`, `migrate(lock_timeout)`.
+- Consumes: Task 2's tables, `ts_or_null`, `migrate(lock_timeout)`.
 - Produces:
   - **0003, in this order:**
     1. The `LOCK TABLE ... IN EXCLUSIVE MODE` of Decision 11.
-    2. `ALTER TABLE metatube.publication DISABLE TRIGGER publication_revise`.
+    2. `CREATE TABLE metatube.publication` and `metatube.publication_revision`, their indexes (Decision 3), and the
+       guard, no-truncate and revision-frozen triggers:
+        - `metatube.publication_guard()`, `BEFORE UPDATE OR DELETE`. On `OLD.post_id IS NOT NULL` it refuses:
+          - a delete;
+          - any change of `post_id`, `destination_id`, `platform`, `subject`, `series`, `episode`, `lang`,
+            `short_number` or `rendition_id`;
+          - a `run_id` change, unless it was `''`;
+          - any update of a row whose `OLD.status = 'removed'`;
+          - `NEW.status = 'removed'`, unless `current_setting('metatube.remove_post_id', true) = OLD.post_id`.
+
+          On a draft it refuses only `NEW.status <> 'draft'` while `NEW.post_id IS NULL`. Messages are Decision 12's.
+        - `publication_no_truncate`, `publication_revise()` (Decision 10), and `publication_revision_frozen()`
+          (refuses update, delete and truncate).
+       `publication_revise` is created after the moves (step 4).
     3. The moves, into the tables of Decision 3:
        - destinations;
        - publications, `ORDER BY yt_video.id`, so the ids follow the old order;
@@ -635,7 +634,7 @@ def test_channels_are_youtube_destinations(store)        # register_destination(
        - pins;
        - collections;
        - analytics.
-    4. `ENABLE TRIGGER publication_revise`.
+    4. `CREATE TRIGGER publication_revise` (Decision 10).
     5. The `DO` count check.
     6. The drops: the `yt_*` tables, `channel`, `yt_video_guard()` and `yt_video_no_truncate()`.
     7. The view `metatube.yt_video` (Decision 2).
@@ -685,6 +684,21 @@ def test_channels_are_youtube_destinations(store)        # register_destination(
 - [ ] **Step 1: Write the failing tests**
 
 ```python
+def test_post_id_never_changes_or_goes(store)            # UPDATE post_id -> "metatube: post <id> cannot be changed or removed"; DELETE -> "... cannot be deleted"
+def test_draft_is_free_but_stays_a_draft(store)          # a row without post_id: update title, delete: allowed; UPDATE status 'live' -> "metatube: draft <id> has no post id, so its status stays draft"; an INSERT of a draft with status 'live' -> plain_error's publication_draft_iff_no_post sentence
+def test_publication_cannot_be_truncated(store)
+def test_key_cannot_move(store)                          # destination, subject, series, episode, lang, short_number, rendition_id each refused
+def test_unknown_run_may_be_filled_once(store)
+def test_removed_only_with_setting_and_then_frozen(store) # status 'removed' refused; with set_config('metatube.remove_post_id', id, true) allowed; any later UPDATE refused
+def test_key_unique_among_rows_not_removed(store)        # a second live row of the key -> UniqueViolation; after the first is removed, allowed
+def test_post_id_unique_per_platform(store)
+def test_rendition_id_must_be_a_sha256(store)
+def test_revision_kinds_and_changed(store)               # insert draft: 0 revisions; one UPDATE setting post_id and title: exactly 1 'posted', changed == []; title only: 'edited', changed == ['title']; platform_meta.privacy only: one 'edited', changed == ['platform_meta']; title + platform_meta in one UPDATE: one 'edited', changed == ['title', 'platform_meta']; posted_at only, url only: none
+def test_promotion_writes_no_revision(store)             # a scheduled row set to 'live': revision count unchanged
+def test_revision_by(store)                              # through PgStore.transaction(): by == rows.BY; then, on that same session, whose metatube.by was defined and now reads '', an autocommit UPDATE of description: by == session_user (the nullif), never ''
+def test_revisions_are_append_only(store)                # UPDATE, DELETE, TRUNCATE on publication_revision refused; INSERT allowed
+def test_unique_post_id_becomes_plain_message(store)
+# test_store_cutover.py:
 def test_stepwise_equals_straight_through(pg_url, pg_url_2)  # A: seed_v1, apply_files [2] (store at (2, 1)), then migrate() applies [3]; B: seed_v1, migrate() applies [2, 3]; fingerprint(A) == fingerprint(B)
 def test_old_tables_gone_view_left(pg_url)       # after the cutover: to_regclass of channel, yt_pin, yt_playlist, yt_daily, yt_traffic, yt_retention None; metatube.yt_video is a view (pg_class.relkind 'v'); schema == (3, 2)
 def test_yt_video_view_is_read_only(pg_url)      # INSERT INTO metatube.yt_video -> psycopg.Error
@@ -703,14 +717,14 @@ def test_orphan_analytics_kept(pg_url)           # the daily rows of the id no r
 def test_cutover_revisions_are_the_baseline(pg_url)  # one 'cutover' revision per post, values == the row's, changed == [], by == 'metatube 0003 cutover'; no 'posted' revision exists
 def test_dry_run_takes_no_lock_and_changes_nothing(pg_url)  # seed_v1; connection B holds an open write on yt_video; preview() returns at once (B still open) with would_apply == [2, 3], before == seed's counts, would_become's statuses equal what migrate() later reports, and the notes; afterwards schema == (1, 1) and no metatube.publication exists; pg_locks shows no lock of preview's backend
 def test_notes_name_the_awkward_rows(pg_url)     # the string `tags`, the bare-date uploaded_at, the orphan analytics, the playlist without id, run_id '' each reported
-def test_count_mismatch_rolls_back(pg_url)       # seed_v1; apply_files [2]; the test adds a BEFORE INSERT trigger on metatube.publication that RETURNs NULL for the Short 2 row; migrate() -> StoreError naming "metatube cutover: publication"; schema still (2, 1); yt_video rows unchanged
+def test_count_mismatch_rolls_back(pg_url)       # seed_v1; apply_files [2]; the test adds a BEFORE INSERT trigger on metatube.pin (0002's, present at (2, 1)) that RETURNs NULL for the blank_caption pin; migrate() -> StoreError naming "metatube cutover: pin"; schema still (2, 1); publication absent; yt_* rows unchanged
 def test_hand_made_publication_refuses(pg_url)   # apply_files [1]; CREATE TABLE metatube.publication (x int); migrate -> StoreError naming SQLSTATE class 42; schema (1, 1)
 def test_two_machines_cut_over_once(pg_url)      # seed_v1; two threads migrate: one has "applied" [2, 3], the other []; counts equal seed's, not doubled
 def test_second_migrate_is_a_no_op(pg_url)       # after the cutover, migrate() == {"applied": []} with no "cutover"
 def test_store_migrate_cli_dry_run(walker_dir_with, pg_url, capsys)  # `store migrate --dry-run` prints would_apply and cutover; exit 0; the schema is unchanged
 ```
 
-- [ ] **Step 2:** `uv run pytest -q -m docker tests/test_store_cutover.py`: FAIL.
+- [ ] **Step 2:** `uv run pytest -q -m docker tests/test_store_cutover.py tests/test_store_schema.py`: FAIL.
 - [ ] **Step 3:** Write 0003 and `cutover.py`. Add `preview()` and `--dry-run`. `migrate` reads `counts` before and
   after the files, and `notes` before.
 - [ ] **Step 4:** Same command: PASS; then `tests/test_store_schema.py` again (its fixture now migrates to `(3, 2)`;
@@ -850,11 +864,9 @@ def test_store_status_on_a_compat_1_store(walker_dir_with, pg_url, capsys)  # ap
   - **The version rule:**
     - compat 2 since 2.0.0;
     - 0002 is the empty neutral schema at compat 1, 0003 the cutover; pending files run in one transaction;
-    - readers tell the cutover by `to_regclass('metatube.publication')` existing (§13). A released MetaTube never
-      leaves a store at `(2, 1)`: the runner applies pending files in one transaction, so 0002 is never committed
-      without 0003. Only this branch's Task 2 commit, and tests, can make one. At `(2, 1)`, Walker 2.0 would read the
-      empty `publication` and see nothing published. So no store that Walker uses may be migrated at Task 2's commit;
-      the Global Constraints say so;
+    - readers tell the cutover by `to_regclass('metatube.publication')` existing (§13). Only 0003 creates it, so a
+      store at `(2, 1)` (which a released MetaTube never leaves, since pending files run in one transaction) reads
+      as a store before the cutover;
     - the cutover's locks, the per-lock timeout and "try again".
   - **Identity:** the destination, plus the key, plus `rendition_id`.
   - **The tables:** each table of Decision 3 with its columns, keys, guard and the guard's messages (Decision 12).
@@ -910,7 +922,8 @@ tests && uv run pytest -q`.
   `test_review_channels.py` (ported to the helpers), plus `test_store_schema.py` and `test_store_gate.py`.
 
 The fixtures are applied in that order after `metatube_0001.sql`, into the session's template database:
-- 0002 creates the empty neutral tables.
+- 0002 creates the empty tables no reader uses.
+- 0003 creates `publication` and `publication_revision`.
 - 0003 then runs on empty `yt_*` tables: it moves zero rows, passes its count check, drops them and creates the view.
 
 That is exactly the cut-over shape Studio reads, at `(3, 2)`.
@@ -971,7 +984,7 @@ def test_holder_finds_a_publication_by_post_id(pgconn)
 - **Spec coverage:**
   - §8 tables -> Decision 3, Tasks 2-3.
   - Renditions (`rendition_id` NULL) -> Decision 3, and a Task 3 test.
-  - Revisions -> Decision 10, Task 2.
+  - Revisions -> Decision 10, Task 3.
   - §9 one-step cutover, the only writer, `schema_version` -> Decision 11, Task 3. 0003 is the one step; 0002
     changes nothing anyone reads.
   - §13 `publication` exists -> Task 3's Walker query test.
@@ -981,7 +994,8 @@ def test_holder_finds_a_publication_by_post_id(pgconn)
   - §10 step 3, the YouTube adapter -> Task 1, Decision 13.
   - Studio -> Task 7.
 - **Divergence:** a store migrated at any commit of this branch is moved forward by later files to the same end state
-  (`test_stepwise_equals_straight_through`). The version and compat are set by each file itself.
+  (`test_stepwise_equals_straight_through`). The version and compat are set by each file itself. A store at `(2, 1)`
+  has no `publication`, so Walker and Studio read it as before the cutover.
 - **Types:**
   - `YtKey` is used in Tasks 4-5 as today.
   - `publications.get` returns `(dict, str | None)`, as `get_sidecar` did.
