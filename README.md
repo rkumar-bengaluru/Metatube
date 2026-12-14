@@ -232,12 +232,13 @@ See [`examples/walker-series/`](examples/walker-series/).
 ### Shared store (Walker sources)
 
 When Walker's `config.yaml` has a `store:` block (Walker's shared Postgres and Azure Blob container), a Walker source
-is in store mode. MetaTube then keeps its records in the store, in its own `metatube` schema: each video's sidecar
-and id per channel (`yt_video`), pins, playlists, and analytics. It also reads the runs Walker synced, so a machine
+is in store mode. MetaTube then keeps its records in the store, in its own `metatube` schema: each post's metadata
+and id per destination (`publication`, with a revision for each change, beside `destination`, `pin`, `collection`
+and the `publication_*` analytics tables), pins, playlists, and analytics. It also reads the runs Walker synced, so a machine
 that never rendered a run, or pruned its folder, can still draft, update and upload it. The details, and what
 Walker may rely on, are in [`docs/reference/store-schema.md`](docs/reference/store-schema.md).
 
-- `metatube-helper store status` shows the store, its schemas and the known channels, and how the container is reached (the SAS days left, or
+- `metatube-helper store status` shows the store, its schemas, the known channels and destinations, and how the container is reached (the SAS days left, or
   "service principal"); `store migrate` sets up
   MetaTube's tables.
 - The container is reached in one of two ways, both from the same places Walker reads its other store keys (the
@@ -336,6 +337,7 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
 - [x] Shared store for Walker sources: records in Walker's Postgres, several channels, pruned runs, pins, and
   analytics with the sentence at each retention drop (0.7.0)
 - [x] Blob access by service principal, no SAS token to renew (0.7.1)
+- [x] Platform-neutral publishing; YouTube as its first adapter (2.0.0)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
 - [ ] Chrome-driven Cloud Console setup

@@ -328,8 +328,27 @@ def test_store_status_json(configured_store, capsys):
     assert code == 0
     assert out["server"] == f"127.0.0.1:55432/{db}" and out["metatube"] == {"version": 3, "compat": 2, "usable": True}
     assert out["walker"]["usable"] is True and out["container"]["reachable"] is True
-    assert out["sas_days_left"] is None and out["channels"] == []
+    assert out["sas_days_left"] is None and out["channels"] == [] and out["destinations"] == []
     assert ":walker@" not in json.dumps(out) and "AccountKey" not in json.dumps(out)
+
+
+@pytest.mark.docker
+def test_store_status_lists_destinations(configured_store, capsys):
+    PgStore(configured_store.db_url).register_destination("youtube", "UCa", "Alpha")
+    code, out = run(capsys, "store", "status")
+    assert code == 0 and out["destinations"] == [{"platform": "youtube", "account_id": "UCa", "title": "Alpha"}]
+    assert out["channels"] == [{"channel_id": "UCa", "title": "Alpha"}]
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("files", [[1], [1, 2]])
+def test_store_status_on_a_compat_1_store(walker_dir_with, pg_url, capsys, files):
+    apply_files(pg_url, files)
+    walker_dir_with(config="store: {}\n", env=f"WALKER_STORE_URL={pg_url}\nWALKER_BLOB_CONNECTION=x\n")
+    code, out = run(capsys, "store", "status")
+    assert code == 1 and out["metatube"]["usable"] is False and out["metatube"]["compat"] == 1
+    assert out["metatube"]["next_step"] == "run metatube-helper store migrate"
+    assert out["channels"] == [] and out["destinations"] == []
 
 
 @pytest.mark.docker

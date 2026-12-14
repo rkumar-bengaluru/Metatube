@@ -1239,7 +1239,7 @@ def _schema_status(found: tuple[int, int] | None, problem) -> dict:
 
 
 def cmd_store_status(a: argparse.Namespace) -> int:
-    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry (or the service principal), channels."""
+    """The store's server (never its credentials), both schemas, the container's reach, the SAS expiry (or the service principal), channels and destinations."""
     from metatube_helper.store.blobs import reachable
     from metatube_helper.store.rows import PgStore, metatube_problem, walker_problem
 
@@ -1252,12 +1252,14 @@ def cmd_store_status(a: argparse.Namespace) -> int:
     try:
         payload["metatube"] = _schema_status(store.schema("metatube"), metatube_problem)
         payload["walker"] = _schema_status(store.schema("walker"), walker_problem)
-        payload["channels"] = ([{"channel_id": k, "title": v} for k, v in store.channels().items()]
-                               if payload["metatube"]["version"] is not None else [])
+        usable = payload["metatube"]["usable"]  # destination exists only from 0002, so a compat 1 store lists none
+        payload["channels"] = [{"channel_id": k, "title": v} for k, v in store.channels().items()] if usable else []
+        payload["destinations"] = ([{"platform": p, "account_id": a, "title": t} for p, a, t in store.destinations()]
+                                    if usable else [])
     except StoreError as exc:
         down = {"version": None, "compat": None, "usable": False, "reason": str(exc),
                 "next_step": "check WALKER_STORE_URL, the network and the server's firewall"}
-        payload.update(metatube=down, walker=dict(down), channels=[])
+        payload.update(metatube=down, walker=dict(down), channels=[], destinations=[])
     finally:
         store.close()
     ok, reason = reachable(s)
