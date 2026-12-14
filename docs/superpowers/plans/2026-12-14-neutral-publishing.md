@@ -120,8 +120,9 @@ Contracts:
 
 3. **The schema.** This DDL is the contract Task 6 documents. 0002 creates `destination`, `pin`, `collection` and
    the three analytics tables, which no other tool reads. 0003 creates `publication` and `publication_revision`,
-   with their indexes, guard and revision triggers, inside the cutover transaction and before the moves. So
-   `metatube.publication` exists only once the cutover has committed.
+   with their indexes and their guard, no-truncate and frozen triggers, inside the cutover transaction and before the
+   moves; `publication_revise` comes after the moves (Decision 10, Task 3). So `metatube.publication` exists only
+   once the cutover has committed.
 
    ```sql
    CREATE TABLE metatube.destination (
@@ -553,11 +554,14 @@ def test_post_gone_maps_video_exists(monkeypatch)   # video_exists False -> True
   - **SQL in 0002:**
     - `metatube.ts_or_null(text) RETURNS timestamptz` (Decision 5; `IMMUTABLE` not claimed).
   - **The version rule in `rows.py`:**
-    - `rows.COMPAT = 2`, `NEEDS = 3` once Task 3 adds 0003 (2 in this task).
-    - `metatube_problem(found)`: None at `(>= NEEDS, 2)`; compat 1 -> `("the metatube schema is from before
-      MetaTube 2.0's cutover (compat 1)", MIGRATE)`; compat > 2 -> "update MetaTube".
+    - In this task `rows.COMPAT` stays 1 and `NEEDS` becomes 2: a store this task migrates is `(2, 1)` with nothing
+      pending, and this task's suite is green on its own. `metatube_problem` is unchanged (compat other than 1 ->
+      "update MetaTube"). `COMPAT = 2` and the compat-1 message come with 0003 in Task 3.
     - `PgStore.migrate(lock_timeout: str = "30s") -> dict` per Decision 11: one transaction for every pending file,
-      compat 1 allowed while a later file is pending, 55P03/40P01 -> "try again".
+      `SET LOCAL lock_timeout` from Python. The files run through `PgStore._apply_pending(conn, files, lock_timeout)
+      -> None`; `migrate`'s own `except psycopg.Error` turns 55P03 and 40P01 into `StoreError("another MetaTube is
+      writing to the store; try again")` (through `rows.migrate_error(e) -> StoreError`), and releases the advisory
+      lock in its `finally` as today.
   - **Destinations:**
     - `PgStore.register_destination(platform: str, account_id: str, title: str) -> int`.
     - `PgStore.destinations() -> list[tuple[str, str, str]]`: (platform, account_id, title).
@@ -569,7 +573,6 @@ def test_post_gone_maps_video_exists(monkeypatch)   # video_exists False -> True
     - A unique violation on `post_id` -> `video X is already recorded for another video`.
     - A unique violation on `platform_id` -> `playlist X is already recorded for another series`.
     - `publication_draft_iff_no_post` -> Decision 12's sentence.
-    - 40P01 and 55P03 -> `another MetaTube is writing to the store; try again`.
   - **`tests/store_seed.py`:**
     - `apply_files(url, numbers)`: executes the named migration files in one transaction, as Studio's fixtures do.
       `apply_files(url, [1])` is a 0.7.1 store.
@@ -585,10 +588,9 @@ def test_needs_counts_the_migration_files(): assert NEEDS == 2           # 3 aft
 def test_0002_creates_beside_yt(pg_url)                  # apply_files [1]; migrate()["applied"] == [2]; schema == (2, 1); yt_video is still a table; destination, pin, collection, publication_daily/_traffic/_retention exist and are empty; to_regclass('metatube.publication') and to_regclass('metatube.publication_revision') are NULL (Walker and Studio see a store before the cutover)
 def test_0_7_1_still_works_at_2_1(pg_url)                # at (2, 1): 0.7.1's metatube_problem (COMPAT 1, NEEDS 1, copied into the test as it was) returns None; an INSERT into yt_video with 0.7.1's SQL succeeds
 def test_times_python_and_sql_agree(store)               # for c in youtube.TIME_CASES: SELECT metatube.ts_or_null(c) == youtube.offset_time(c) (both None, or equal instants); again under SET TimeZone = 'Asia/Kolkata'
-def test_compat_1_says_migrate(pg_url)                   # apply_files [1]; metatube_problem(schema) step == MIGRATE
-def test_compat_3_says_update(store, pg_url)
-def test_two_migrates_at_once_apply_each_file_once(pg_url)  # the existing test, now [1, 2] and []
-def test_deadlock_and_lock_timeout_map_to_try_again()    # unit, no database: plain_error(psycopg.errors.DeadlockDetected()) and (LockNotAvailable()) -> "another MetaTube is writing to the store; try again"
+def test_compat_2_says_update(store, pg_url)             # schema_version set to compat 2: "update MetaTube" (in this task COMPAT is 1)
+def test_two_migrates_at_once_apply_each_file_once(pg_url)  # the existing test: one thread "applied" [1, 2], the other []; schema (2, 1)
+def test_migrate_maps_deadlock_and_lock_timeout(pg_url, monkeypatch)  # monkeypatch PgStore._apply_pending to raise psycopg.errors.DeadlockDetected, then LockNotAvailable: migrate() raises StoreError "another MetaTube is writing to the store; try again"; afterwards pg_try_advisory_lock(hashtext('metatube.migrate')) succeeds on another connection (the lock was released) and schema is unchanged
 def test_register_destination_upserts_title(store)
 def test_channels_are_youtube_destinations(store)        # register_destination('linkedin', ...) is not in channels()
 ```
@@ -603,7 +605,10 @@ def test_channels_are_youtube_destinations(store)        # register_destination(
 
 **Files:**
 - Create: `.../store/migrations/0003_cutover.sql` (written whole here), `.../store/cutover.py`
-- Modify: `.../store/rows.py` (`NEEDS` 3, `preview()`), `.../cli.py` (`cmd_store_migrate`, `--dry-run`)
+- Modify: `.../store/rows.py` (`NEEDS` 3, `COMPAT = 2`; `metatube_problem`: None at `(>= NEEDS, 2)`, compat 1 ->
+  `("the metatube schema is from before MetaTube 2.0's cutover (compat 1)", MIGRATE)`, compat > 2 -> "update
+  MetaTube"; `migrate` allows compat 1 while 0003 is pending; `preview()`), `.../cli.py` (`cmd_store_migrate`,
+  `--dry-run`)
 - Test also: `skills/metatube/helper/tests/test_store_schema.py` gets the `publication` guard and revision tests
   (moved from Task 2's plan, run on a store at `(3, 2)`)
 - Test: `skills/metatube/helper/tests/test_store_cutover.py`, `tests/store_seed.py` (`seed_v1`, `fingerprint`)
@@ -698,6 +703,9 @@ def test_promotion_writes_no_revision(store)             # a scheduled row set t
 def test_revision_by(store)                              # through PgStore.transaction(): by == rows.BY; then, on that same session, whose metatube.by was defined and now reads '', an autocommit UPDATE of description: by == session_user (the nullif), never ''
 def test_revisions_are_append_only(store)                # UPDATE, DELETE, TRUNCATE on publication_revision refused; INSERT allowed
 def test_unique_post_id_becomes_plain_message(store)
+def test_compat_1_says_migrate(pg_url)                   # apply_files [1], and apply_files [1, 2]: metatube_problem(schema) step == MIGRATE, reason names the cutover
+def test_compat_3_says_update(store, pg_url)
+def test_two_migrates_at_once_apply_each_file_once(pg_url)  # now: one thread "applied" [1, 2, 3], the other []; schema (3, 2)
 # test_store_cutover.py:
 def test_stepwise_equals_straight_through(pg_url, pg_url_2)  # A: seed_v1, apply_files [2] (store at (2, 1)), then migrate() applies [3]; B: seed_v1, migrate() applies [2, 3]; fingerprint(A) == fingerprint(B)
 def test_old_tables_gone_view_left(pg_url)       # after the cutover: to_regclass of channel, yt_pin, yt_playlist, yt_daily, yt_traffic, yt_retention None; metatube.yt_video is a view (pg_class.relkind 'v'); schema == (3, 2)
@@ -717,7 +725,9 @@ def test_orphan_analytics_kept(pg_url)           # the daily rows of the id no r
 def test_cutover_revisions_are_the_baseline(pg_url)  # one 'cutover' revision per post, values == the row's, changed == [], by == 'metatube 0003 cutover'; no 'posted' revision exists
 def test_dry_run_takes_no_lock_and_changes_nothing(pg_url)  # seed_v1; connection B holds an open write on yt_video; preview() returns at once (B still open) with would_apply == [2, 3], before == seed's counts, would_become's statuses equal what migrate() later reports, and the notes; afterwards schema == (1, 1) and no metatube.publication exists; pg_locks shows no lock of preview's backend
 def test_notes_name_the_awkward_rows(pg_url)     # the string `tags`, the bare-date uploaded_at, the orphan analytics, the playlist without id, run_id '' each reported
-def test_count_mismatch_rolls_back(pg_url)       # seed_v1; apply_files [2]; the test adds a BEFORE INSERT trigger on metatube.pin (0002's, present at (2, 1)) that RETURNs NULL for the blank_caption pin; migrate() -> StoreError naming "metatube cutover: pin"; schema still (2, 1); publication absent; yt_* rows unchanged
+def test_count_mismatch_rolls_back(pg_url)       # two cases, both seed_v1 + apply_files [2], both ending with schema still (2, 1), publication absent, yt_* rows unchanged:
+                                                 #  (a) a test BEFORE INSERT trigger on metatube.pin RETURNs NULL for the blank_caption pin -> StoreError naming "metatube cutover: pin"
+                                                 #  (b) a test AFTER INSERT trigger on metatube.pin inserts one extra yt_video row (pins move after publications, so publication is one short) -> StoreError naming "metatube cutover: publication"
 def test_hand_made_publication_refuses(pg_url)   # apply_files [1]; CREATE TABLE metatube.publication (x int); migrate -> StoreError naming SQLSTATE class 42; schema (1, 1)
 def test_two_machines_cut_over_once(pg_url)      # seed_v1; two threads migrate: one has "applied" [2, 3], the other []; counts equal seed's, not doubled
 def test_second_migrate_is_a_no_op(pg_url)       # after the cutover, migrate() == {"applied": []} with no "cutover"
