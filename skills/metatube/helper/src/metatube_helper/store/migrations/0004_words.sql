@@ -14,7 +14,8 @@ BEGIN
      AND (NEW.title IS DISTINCT FROM OLD.title OR NEW.description IS DISTINCT FROM OLD.description
           OR NEW.tags IS DISTINCT FROM OLD.tags)
      AND coalesce(current_setting('metatube.words_writer', true), '') <> 'walker' THEN
-    RAISE EXCEPTION 'metatube: post % publishes Walker''s words; change them in Walker', OLD.post_id;
+    RAISE EXCEPTION 'metatube: post % publishes Walker''s words; change them in Walker',
+      coalesce(OLD.post_id, NEW.post_id, '(draft)');
   END IF;
   RETURN NEW;
 END

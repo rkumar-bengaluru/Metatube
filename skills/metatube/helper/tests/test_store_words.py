@@ -126,6 +126,38 @@ def test_trigger_refuses_words_change_on_walker_row(store):
 
 
 @pytest.mark.docker
+def test_trigger_message_names_a_draft(store):
+    draft = _pub(store, None, short=2)
+    with store.transaction() as cur:
+        cur.execute("UPDATE metatube.publication SET words = 'walker' WHERE id = %s", (draft,))
+    with pytest.raises(psycopg.errors.RaiseException) as e, store.transaction() as cur:
+        cur.execute("UPDATE metatube.publication SET title = 'x' WHERE id = %s", (draft,))
+    assert str(plain_error(e.value)) == "post (draft) publishes Walker's words; change them in Walker"
+
+
+@pytest.mark.docker
+def test_replace_keeps_walker_words(store):
+    pid, dest = _walker_row(store)
+    with store.transaction() as cur:
+        pubs.replace(cur, dest, KEY, "abc", "new1", LIVE)
+    with store.transaction() as cur:
+        cur.execute("SELECT post_id, status, words, title, description, tags FROM metatube.publication "
+                    "ORDER BY id")
+        assert cur.fetchall() == [("abc", "removed", "walker", "t", "d", ["a", "b"]),
+                                  ("new1", "live", "walker", "t", "d", ["a", "b"])]
+        assert pubs.words_of(cur, dest, KEY) == "walker"
+
+
+@pytest.mark.docker
+def test_replace_keeps_metatube_words(store):
+    _pub(store)
+    dest = _dest(store)
+    with store.transaction() as cur:
+        pubs.replace(cur, dest, KEY, "abc", "new1", LIVE)
+        assert pubs.words_of(cur, dest, KEY) == "metatube"
+
+
+@pytest.mark.docker
 def test_trigger_allows_walker_writer(store):
     pid, dest = _walker_row(store)
     with store.transaction() as cur:
@@ -170,6 +202,15 @@ def test_last_sent_prefers_applied(store):
         pubs.record_applied(cur, dest, KEY, {"title": "sent 2", "description": "d2", "tags": ["y", "z"]})
     with store.transaction() as cur:
         assert pubs.last_sent(cur, dest, KEY) == {"title": "sent 2", "description": "d2", "tags": ["y", "z"]}
+
+
+@pytest.mark.docker
+def test_last_sent_unknown_after_partial_apply(store):
+    _pub(store, sidecar={**LIVE, "uploaded_at": "2026-12-01T09:00:00Z"})
+    dest = _dest(store)
+    with store.transaction() as cur:
+        pubs.record_applied(cur, dest, KEY, {"title": "title only"})
+        assert pubs.last_sent(cur, dest, KEY) is None
 
 
 @pytest.mark.docker

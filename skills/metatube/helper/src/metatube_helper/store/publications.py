@@ -63,11 +63,11 @@ def _values(sidecar: dict, post_id: str | None) -> tuple:
             meta.title, meta.description, meta.tags, _jsonb(meta.platform_meta))
 
 
-def _insert(cur, dest: int, key, values: tuple) -> None:
+def _insert(cur, dest: int, key, values: tuple, words: str = "metatube") -> None:
     cur.execute("INSERT INTO metatube.publication (destination_id, platform, subject, series, episode, lang, run_id, "
-                "short_number, post_id, url, status, posted_at, title, description, tags, platform_meta) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (dest, youtube.NAME, *key_params(dest, key)[1:], *values))
+                "short_number, post_id, url, status, posted_at, title, description, tags, platform_meta, words) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (dest, youtube.NAME, *key_params(dest, key)[1:], *values, words))
 
 
 def write_metadata(cur, dest: int, key, sidecar: dict, post_id: str | None) -> None:
@@ -90,16 +90,19 @@ def insert(cur, dest: int, key, sidecar: dict, post_id: str | None) -> None:
 
 def replace(cur, dest: int, key, old: str, new: str, sidecar: dict) -> None:
     """Replace-deleted (YouTube said `old` is gone): the old row becomes `removed`, keeping its post id, revisions and
-    analytics, and a new row of the same key holds `new` with the sidecar's metadata."""
+    analytics, and a new row of the same key holds `new` with the sidecar's metadata and the old row's `words` (a
+    Walker video stays Walker's). Neither statement needs WALKER_WRITER: the removal changes only `status`, and the
+    words trigger guards updates, not inserts."""
     cur.execute("SELECT set_config('metatube.remove_post_id', %s, true)", (old,))
     # Remove first, then insert: publication_key is unique only among rows not removed, so the key is free only once
     # the old row is 'removed'. The other way round, the insert fails with a unique violation.
     cur.execute("/* removed before the new row is inserted: publication_key is unique only among rows not removed */ "
-                f"UPDATE metatube.publication SET status = 'removed' WHERE {KEY_WHERE} AND post_id = %s",
-                (*key_params(dest, key), old))
-    if cur.rowcount != 1:
+                f"UPDATE metatube.publication SET status = 'removed' WHERE {KEY_WHERE} AND post_id = %s "
+                "RETURNING words", (*key_params(dest, key), old))
+    removed = cur.fetchall()
+    if len(removed) != 1:
         raise StoreError(f"the store's row does not hold video {old}; nothing was replaced")
-    _insert(cur, dest, key, _values(sidecar, new))
+    _insert(cur, dest, key, _values(sidecar, new), removed[0][0])
 
 
 def record_applied(cur, dest: int, key, sent: dict) -> None:
@@ -120,8 +123,9 @@ def record_applied(cur, dest: int, key, sent: dict) -> None:
 
 # -- Walker's words (0004) -------------------------------------------------------------------------------------------
 
-# Run inside a transaction before it writes the title, description or tags of a row whose `words` is 'walker': the
-# trigger publication_walker_words refuses them otherwise. Only MetaTube's Walker path runs it.
+# Run inside a write transaction (PgStore.transaction(): the setting is local to it, and gone in autocommit) before it
+# writes the title, description or tags of a row whose `words` is 'walker': the trigger publication_walker_words
+# refuses them otherwise. Only MetaTube's Walker path runs it.
 WALKER_WRITER = "SELECT set_config('metatube.words_writer', 'walker', true)"
 WORDS = ("metatube", "walker")
 
@@ -144,7 +148,9 @@ def set_words(cur, dest: int, key, words: str) -> None:
 def last_sent(cur, dest: int, key) -> dict | None:
     """What YouTube was last sent for the key's row, `{"title", "description", "tags"}` (tags a list): its newest
     `applied` revision; else, when MetaTube uploaded it (`uploaded_at` in its platform_meta), its newest `posted`
-    revision; else None (unknown: a hand upload, or only the cutover's baseline, which records the row, not YouTube)."""
+    revision; else None (unknown: a hand upload, or only the cutover's baseline, which records the row, not YouTube).
+    An `applied` revision that did not send all three fields (MetaTube's path may send only some; its other fields
+    hold the row's values, not what YouTube has) is unknown too: the Walker path then sends all three."""
     cur.execute(f"SELECT id, platform_meta ? 'uploaded_at' FROM metatube.publication WHERE {KEY_WHERE}",
                 key_params(dest, key))
     row = cur.fetchone()
@@ -152,12 +158,15 @@ def last_sent(cur, dest: int, key) -> dict | None:
         return None
     pid, uploaded = row
     kinds = ["applied", "posted"] if uploaded else ["applied"]
-    cur.execute("SELECT title, description, tags FROM metatube.publication_revision WHERE publication_id = %s "
-                "AND kind = ANY(%s) ORDER BY kind = 'applied' DESC, id DESC LIMIT 1", (pid, kinds))
+    cur.execute("SELECT kind, changed, title, description, tags FROM metatube.publication_revision "
+                "WHERE publication_id = %s AND kind = ANY(%s) ORDER BY kind = 'applied' DESC, id DESC LIMIT 1",
+                (pid, kinds))
     found = cur.fetchone()
     if found is None:
         return None
-    title, description, tags = found
+    kind, changed, title, description, tags = found
+    if kind == "applied" and not set(youtube.MOVED) <= set(changed):
+        return None
     return {"title": title, "description": description, "tags": list(tags) if tags is not None else None}
 
 

@@ -163,9 +163,10 @@ publication cannot be truncated`.
 
 **Walker's words** (`metatube.publication_walker_words()`, `BEFORE UPDATE`, version 4). On a row whose `words` is
 `walker` before or after the update, a change to `title`, `description` or `tags` is refused with `metatube: post
-<post_id> publishes Walker's words; change them in Walker`, unless the transaction ran `SELECT
-set_config('metatube.words_writer', 'walker', true)` (only MetaTube's Walker path does). `platform_meta`, `status`
-and the `words` marker itself are not guarded by it; changing `words` alone writes no revision.
+<post_id> publishes Walker's words; change them in Walker` (`(draft)` in place of a post id the row does not have
+yet), unless the transaction ran `SELECT set_config('metatube.words_writer', 'walker', true)` (only MetaTube's
+Walker path does). `platform_meta`, `status` and the `words` marker itself are not guarded by it; changing `words`
+alone writes no revision.
 
 Replacing a deleted post makes a new publication: in one transaction the old row goes to `removed` (first, which
 frees its key) and a row with the same key and metadata and the new `post_id` is inserted. A removed row keeps its
