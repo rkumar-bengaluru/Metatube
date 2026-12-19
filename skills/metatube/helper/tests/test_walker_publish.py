@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -240,7 +241,7 @@ def test_ask_unknown_run(tmp_path, fake_walker):
 
 
 def test_ask_exit_3_bug(tmp_path, fake_walker):
-    fake_walker(code=3, doc="", stderr="Walker hit a bug; the log is at C:/x/log.txt\n")
+    fake_walker(code=3, doc="", stderr="Doing: running walker (KeyError: x)\nLog: C:/x/log.txt\n")
     with pytest.raises(wp.WalkerPublishError, match="log.txt"):
         _ask(tmp_path)
 
@@ -373,3 +374,344 @@ def test_parse_problems_by_short_numbers_are_ints():
                                   "shorts": {"1": [], "2": ["Short 2 has no words"]}})
     words = wp.parse(doc, run=RUN, lang="en")
     assert words.problems_by["shorts"] == {1: [], 2: ["Short 2 has no words"]}
+
+
+def test_parse_approved_without_final_or_shorts_refuses():
+    with pytest.raises(wp.WalkerPublishError, match="`approved.final`"):
+        wp.parse(walker_doc(approved={"words": True}), run=RUN, lang="en")
+
+
+# review notes on ask, locate and _run
+
+
+def test_ask_caches_failures(tmp_path, fake_walker):
+    bin_dir = fake_walker(code=2, doc="", stderr="Error: the store timed out\n")
+    with pytest.raises(wp.WalkerPublishError, match="timed out"):
+        _ask(tmp_path)
+    source = tmp_path / "AEVIS" / ".walker" / "series" / "s1"
+    with pytest.raises(wp.WalkerPublishError, match="timed out"):
+        wp.ask(wp.locate().cli, source=source, key=_key(), timeout=60)
+    assert len(_calls(bin_dir)) == 1
+
+
+def test_ask_caches_older_walker(tmp_path, fake_walker):
+    doc = walker_doc()
+    del doc["words"]
+    bin_dir = fake_walker(doc=doc)
+    with pytest.raises(wp.OlderWalker):
+        _ask(tmp_path)
+    source = tmp_path / "AEVIS" / ".walker" / "series" / "s1"
+    with pytest.raises(wp.OlderWalker):
+        wp.ask(wp.locate().cli, source=source, key=_key(), timeout=60)
+    assert len(_calls(bin_dir)) == 1
+
+
+def test_locate_note_keeps_a_start_error(monkeypatch):
+    monkeypatch.setattr(wp.shutil, "which", lambda name: "C:/nowhere/walker.exe")
+
+    def broken(argv, timeout):
+        raise wp.WalkerPublishError("walker could not be started: [WinError 2] not found")
+
+    monkeypatch.setattr(wp, "_run", broken)
+    wp.forget()
+    try:
+        note = wp.locate().note
+    finally:
+        wp.forget()
+    assert "could not be started" in note
+    assert "did not answer" not in note
+
+
+def test_locate_note_on_timeout(monkeypatch):
+    monkeypatch.setattr(wp.shutil, "which", lambda name: "C:/nowhere/walker.exe")
+
+    def slow(argv, timeout):
+        raise wp._Timeout(f"walker publish did not answer in {timeout:g} s")
+
+    monkeypatch.setattr(wp, "_run", slow)
+    wp.forget()
+    try:
+        note = wp.locate(timeout=30).note
+    finally:
+        wp.forget()
+    assert note == "walker --version (C:/nowhere/walker.exe) did not answer in 30 s"
+
+
+def test_run_timeout_second_communicate_bounded(monkeypatch):
+    calls = []
+
+    class Stuck:
+        pid = 1
+        returncode = None
+
+        def communicate(self, timeout=None):
+            calls.append(timeout)
+            raise wp.subprocess.TimeoutExpired("walker", timeout)
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(wp.subprocess, "Popen", lambda *a, **k: Stuck())
+    monkeypatch.setattr(wp.subprocess, "run", lambda *a, **k: None)
+    with pytest.raises(wp.WalkerPublishError, match="did not answer in 1 s"):
+        wp._run(["walker"], 1)
+    assert calls == [1, 10]
+
+
+def test_ask_exit_3_quotes_only_the_log_line(tmp_path, fake_walker):
+    stderr = ("Doing: running walker (OperationalError: password authentication failed for user \"walker\")\n"
+              "Expected: no error: this is a Walker bug\n"
+              "Next: report it with the log below\n"
+              "Log: C:/Users/x/.walker/logs/walker.log\n")
+    fake_walker(code=3, doc="", stderr=stderr)
+    with pytest.raises(wp.WalkerPublishError) as e:
+        _ask(tmp_path)
+    assert "Log: C:/Users/x/.walker/logs/walker.log" in str(e.value)
+    assert "password" not in str(e.value) and "OperationalError" not in str(e.value)
+
+
+# choose_path (spec 4.4)
+
+
+def _words(**over) -> wp.Words:
+    return wp.parse(walker_doc(**over), run=RUN, lang="en")
+
+
+def test_path_ok_store_read_is_walker():
+    assert wp.choose_path(_words(), store_mode=True) == "walker"
+
+
+def test_path_none_store_read_is_today():
+    w = _words(words="none", video=None, shorts=[], problems=["no publish.yaml for en"],
+               problems_by={"run": [], "video": ["no publish.yaml for en"], "playlist": [], "shorts": {}})
+    assert wp.choose_path(w, store_mode=True) == "today"
+
+
+def test_path_none_gated_series_is_today():
+    w = _words(words="none", video=None, approved={"words": False, "final": False})
+    assert wp.choose_path(w, store_mode=True) == "today"
+
+
+def test_store_unread_refuses():
+    w = _words(store={"configured": True, "read": False})
+    with pytest.raises(wp.WalkerPublishError, match="Walker could not read the shared store: walker store status"):
+        wp.choose_path(w, store_mode=True)
+
+
+def test_store_not_configured_refuses_in_store_mode():
+    w = _words(store={"configured": False, "read": False})
+    with pytest.raises(wp.WalkerPublishError, match="Walker could not read the shared store"):
+        wp.choose_path(w, store_mode=True)
+
+
+@pytest.mark.parametrize("store_mode", [True, False])
+def test_unreadable_words_refuses(store_mode):
+    w = _words(words="unreadable", problems=["publish/en/publish.yaml: line 3: bad indent"])
+    with pytest.raises(wp.WalkerPublishError) as e:
+        wp.choose_path(w, store_mode=store_mode)
+    assert str(e.value) == "Walker's words cannot be read (unreadable): publish/en/publish.yaml: line 3: bad indent"
+
+
+@pytest.mark.parametrize("store_mode", [True, False])
+def test_store_unread_words_refuses(store_mode):
+    w = _words(words="store_unread", store={"configured": True, "read": store_mode},
+               problems=["the store was not read"])
+    with pytest.raises(wp.WalkerPublishError, match=r"cannot be read \(store_unread\)"):
+        wp.choose_path(w, store_mode=store_mode)
+
+
+@pytest.mark.parametrize("store_mode", [True, False])
+def test_unsaved_words_refuses(store_mode):
+    w = _words(words="unsaved", problems=["publish.yaml is not in the saved record"])
+    with pytest.raises(wp.WalkerPublishError, match=r"cannot be read \(unsaved\): publish.yaml is not in the saved"):
+        wp.choose_path(w, store_mode=store_mode)
+
+
+def test_file_mode_without_store_goes_on():
+    no_store = {"configured": False, "read": False}
+    assert wp.choose_path(_words(store=no_store, words="none", video=None), store_mode=False) == "today"
+    assert wp.choose_path(_words(store=no_store), store_mode=False) == "today"  # words ok: warn, today's path
+
+
+# refusal (spec 5)
+
+
+def _by(run=(), video=(), playlist=(), shorts=None) -> dict:
+    shorts = {"1": [], "2": []} if shorts is None else shorts
+    problems = [*run, *video, *playlist, *(p for v in shorts.values() for p in v)]
+    return {"problems": problems,
+            "problems_by": {"run": list(run), "video": list(video), "playlist": list(playlist), "shorts": shorts}}
+
+
+def test_run_problem_blocks_video_and_shorts():
+    w = _words(**_by(run=["the run is not saved"]))
+    for item in ("video", 1, 2, "playlist"):
+        assert "the run is not saved" in wp.refusal(w, item)
+    assert wp.refusal(w, "video") == "not publishable: the run is not saved"
+
+
+def test_video_problem_blocks_only_video():
+    w = _words(**_by(video=["title: YouTube rejects '<' and '>'", "description: too long"]))
+    assert wp.refusal(w, "video") == ("not publishable: title: YouTube rejects '<' and '>'\n"
+                                      "not publishable: description: too long")
+    assert wp.refusal(w, 1) is None and wp.refusal(w, 2) is None and wp.refusal(w, "playlist") is None
+
+
+def test_playlist_problem_blocks_only_playlist():
+    w = _words(**_by(playlist=["the series has no description"]))
+    assert wp.refusal(w, "playlist") == "the playlist's words are not ready: the series has no description"
+    assert wp.refusal(w, "video") is None and wp.refusal(w, 1) is None
+
+
+def test_short_problem_blocks_only_that_short():
+    w = _words(**_by(shorts={"1": [], "2": ["Short 2 has no title"]}))
+    assert wp.refusal(w, 2) == "not publishable: Short 2 has no title"
+    assert wp.refusal(w, 1) is None and wp.refusal(w, "video") is None
+    assert wp.item_problems(w, 2) == ["Short 2 has no title"]
+
+
+def test_fallback_short_prefix_without_problems_by():
+    w = replace(_words(problems=["Short 2 has no title", "Short 12: too long", "the run is not saved"]),
+                problems_by=None)
+    assert wp.item_problems(w, 2) == ["the run is not saved", "Short 2 has no title"]
+    assert wp.item_problems(w, 12) == ["the run is not saved", "Short 12: too long"]
+    assert wp.item_problems(w, 1) == ["the run is not saved"]
+    assert wp.item_problems(w, "video") == ["the run is not saved"]
+    assert wp.item_problems(w, "playlist") == ["the run is not saved"]
+
+
+def test_words_false_refuses_video_not_shorts():
+    w = _words(approved={"words": False, "final": True})
+    assert wp.refusal(w, "video") == "the words (publish/en) are not approved: approve them in Walker Studio"
+    assert wp.refusal(w, 1) is None
+
+
+def test_final_false_refuses_video_and_shorts():
+    w = _words(approved={"words": True, "final": False})
+    assert wp.refusal(w, "video") == "this run is not the approved final (final/en): approve it in Walker Studio"
+    assert wp.refusal(w, 2) == "the Shorts are approved with the final (final/en), which is not approved"
+
+
+def test_null_approvals_pass_when_store_read():
+    w = _words(approved={"words": None, "final": None})
+    assert wp.refusal(w, "video") is None and wp.refusal(w, 1) is None
+    no_store = _words(approved={"words": None, "final": None}, store={"configured": False, "read": False})
+    assert wp.refusal(no_store, "video") is None  # file mode, no store
+
+
+def test_null_approvals_refused_when_store_unread():
+    w = _words(approved={"words": None, "final": None}, store={"configured": True, "read": False})
+    for item in ("video", 1, "playlist"):
+        assert wp.refusal(w, item).startswith("Walker could not read the shared store")
+
+
+def test_no_cut_refuses_video():
+    w = _words(cut=None)
+    assert wp.refusal(w, "video") == ("the cut (none) does not match Walker's record: "
+                                      f"walker fetch --run {RUN}, then try again")
+    assert wp.refusal(w, 1) is None
+
+
+def test_short_without_entry_refused():
+    w = _words()
+    assert wp.refusal(w, 3) == "Walker has no words for Short 3"
+    assert wp.item_words(w, 3) is None
+
+
+def test_no_playlist_refused():
+    doc = walker_doc()
+    del doc["playlist"]
+    w = wp.parse(doc, run=RUN, lang="en")
+    assert wp.refusal(w, "playlist") == "the playlist's words are not ready: Walker gave no playlist"
+    assert wp.item_words(w, "playlist") is None
+
+
+def test_warnings_never_refuse():
+    w = _words(warnings=["the title is 80 characters", "Short 1 has 5 tags"])
+    for item in ("video", 1, 2, "playlist"):
+        assert wp.refusal(w, item) is None
+
+
+def test_unreadable_words_refuse_every_item():
+    w = _words(words="unsaved", problems=[])
+    for item in ("video", 1, "playlist"):
+        assert wp.refusal(w, item) == "Walker's words cannot be read (unsaved): Walker gave no reason"
+
+
+def test_item_words():
+    w = _words()
+    assert wp.item_words(w, "video") == {"title": "AEVIS in five minutes", "description": "What AEVIS does.",
+                                         "tags": ["aevis", "demo"]}
+    assert wp.item_words(w, 2) == {"title": "Short two", "description": "Two.", "tags": ["aevis"]}
+    assert wp.item_words(w, "playlist") == {"title": "AEVIS in practice", "description": "The series."}
+
+
+# build_sidecar, unchanged
+
+WORDS_EN = {"title": "AEVIS in five minutes", "description": "What AEVIS does.",
+            "tags": ["aevis", "demo", "ai agents", "evaluation", "open source", "python", "llm", "testing"]}
+DEFAULTS = {"privacy": "public", "category_id": "28", "default_language": "en", "default_audio_language": "en",
+            "made_for_kids": False}
+
+
+def test_sidecar_defaults_from_config():
+    s = wp.build_sidecar(WORDS_EN, lang="en", row=None, defaults=DEFAULTS)
+    assert s == {"title": WORDS_EN["title"], "description": WORDS_EN["description"], "privacy": "public",
+                 "tags": WORDS_EN["tags"], "category_id": "28", "default_language": "en",
+                 "default_audio_language": "en", "made_for_kids": False}
+    assert list(s) == ["title", "description", "privacy", "tags", "category_id", "default_language",
+                       "default_audio_language", "made_for_kids"]
+    assert s["tags"] is not WORDS_EN["tags"]
+
+
+def test_sidecar_settings_from_draft_row():
+    row = {"title": "MetaTube's draft", "description": "old", "tags": ["old"], "privacy": "unlisted",
+           "category_id": "27", "made_for_kids": True, "publish_at": "2099-01-01T10:00:00+05:30",
+           "default_language": "fr"}
+    s = wp.build_sidecar(WORDS_EN, lang="en", row=row, defaults=DEFAULTS)
+    assert s["title"] == WORDS_EN["title"] and s["description"] == WORDS_EN["description"]
+    assert s["tags"] == WORDS_EN["tags"]
+    assert (s["privacy"], s["category_id"], s["made_for_kids"]) == ("unlisted", "27", True)
+    assert s["publish_at"] == "2099-01-01T10:00:00+05:30"
+    assert s["default_language"] == "en"  # from the key's language, never the row
+    assert list(s)[:4] == ["title", "description", "privacy", "publish_at"]
+
+
+def test_sidecar_flags_override():
+    row = {"privacy": "unlisted", "category_id": "27", "publish_at": "2099-01-01T10:00:00+05:30"}
+    s = wp.build_sidecar(WORDS_EN, lang="en", row=row, defaults=DEFAULTS, privacy="private",
+                         publish_at="2099-02-02T09:00:00+00:00")
+    assert s["privacy"] == "private"
+    assert s["publish_at"] == "2099-02-02T09:00:00+00:00"
+    assert s["category_id"] == "27"
+
+
+def test_sidecar_hindi_and_chinese_codes():
+    hi = wp.build_sidecar(WORDS_EN, lang="hi", row=None, defaults=DEFAULTS)
+    assert (hi["default_language"], hi["default_audio_language"]) == ("hi", "hi")
+    zh = wp.build_sidecar(WORDS_EN, lang="zh", row=None, defaults=DEFAULTS)
+    assert (zh["default_language"], zh["default_audio_language"]) == ("zh-Hans", "zh-Hans")
+
+
+def test_sidecar_lints_clean():
+    from metatube_helper.schema import lint
+
+    result = lint(wp.build_sidecar(WORDS_EN, lang="en", row=None, defaults=DEFAULTS))
+    assert result.ok and result.warnings == []
+    row = {"privacy": "private", "publish_at": "2099-01-01T10:00:00+05:30", "category_id": "28"}
+    assert lint(wp.build_sidecar(WORDS_EN, lang="hi", row=row, defaults=DEFAULTS)).ok
+
+
+def test_unchanged_none_last_is_false():
+    assert wp.unchanged(WORDS_EN, None) is False
+
+
+def test_unchanged_same():
+    sidecar = wp.build_sidecar(WORDS_EN, lang="en", row=None, defaults=DEFAULTS)
+    assert wp.unchanged(sidecar, dict(WORDS_EN)) is True
+    assert wp.unchanged(sidecar, {**WORDS_EN, "description": "edited"}) is False
+
+
+def test_unchanged_tags_order_matters():
+    last = {**WORDS_EN, "tags": list(reversed(WORDS_EN["tags"]))}
+    assert wp.unchanged(WORDS_EN, last) is False

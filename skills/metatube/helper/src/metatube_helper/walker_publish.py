@@ -12,12 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from metatube_helper.store.blobs import cache_dir
-from metatube_helper.walker import load_source
+from metatube_helper.walker import load_source, youtube_language
 
 MIN_VERSION = (2, 7, 0)
 NEW_KEYS = ("words", "store", "problems_by")  # an answer without them is an older Walker
 WORDS = ("ok", "none", "unreadable", "store_unread", "unsaved")
+UNREADABLE = ("unreadable", "store_unread", "unsaved")  # words that may exist but cannot be read: always refuse
 STDERR_LINES = 20
+SHORT_PROBLEM = re.compile(r"^Short (\d+)\b")  # fallback only, when problems_by is absent
 _VERSION = re.compile(r"^walker, version (\d+)\.(\d+)\.(\d+)$")
 
 
@@ -40,6 +42,10 @@ class Located:
 
 class WalkerPublishError(Exception):
     """A refusal: its message says why."""
+
+
+class _Timeout(WalkerPublishError):
+    """`walker` did not answer in time."""
 
 
 class OlderWalker(Exception):
@@ -70,7 +76,7 @@ class Words:
 
 
 _located: Located | None = None
-_answers: dict[tuple[str, str, str], Words] = {}
+_answers: dict[tuple[str, str, str], Words | WalkerPublishError | OlderWalker] = {}  # failures too
 
 
 def forget() -> None:
@@ -95,8 +101,11 @@ def _run(argv: list[str], timeout: float) -> tuple[int, str, str]:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
         else:
             p.kill()
-        p.communicate()
-        raise WalkerPublishError(f"walker publish did not answer in {timeout:g} s") from None
+        try:
+            p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass  # a grandchild still holds the pipes: give up on its output, the refusal stands
+        raise _Timeout(f"walker publish did not answer in {timeout:g} s") from None
     return p.returncode, out or "", err or ""
 
 
@@ -114,8 +123,10 @@ def _locate(timeout: float) -> Located:
         return Located(None, "walker is not on the PATH")
     try:
         code, out, _ = _run([path, "--version"], timeout)
-    except WalkerPublishError:
+    except _Timeout:
         return Located(None, f"walker --version ({path}) did not answer in {timeout:g} s")
+    except WalkerPublishError as e:
+        return Located(None, f"walker --version ({path}): {e}")
     m = _VERSION.match(out.strip())
     if code != 0 or m is None:
         said = out.strip().splitlines()[-1] if out.strip() else f"nothing (exit {code})"
@@ -170,24 +181,38 @@ def _repo(source: Path, subject: str) -> Path:
 
 
 def ask(cli: WalkerCli, *, source: Path, key, timeout: float) -> Words:
-    """Walker's answer for `key`'s run, asked once per process per (walker folder, lang, run)."""
+    """Walker's answer for `key`'s run, asked once per process per (walker folder, lang, run); a failure is
+    remembered too and raised again (a store that timed out must not cost the timeout once per item)."""
     repo, folder = walker_args(source, key)
     cache_key = (str(folder), key.lang, key.run_id)
-    if cache_key in _answers:
-        return _answers[cache_key]
+    if cache_key not in _answers:
+        try:
+            _answers[cache_key] = _ask(cli, repo, folder, key, timeout)
+        except (WalkerPublishError, OlderWalker) as e:
+            _answers[cache_key] = e
+    got = _answers[cache_key]
+    if isinstance(got, Exception):
+        raise got
+    return got
+
+
+def _ask(cli: WalkerCli, repo: Path, folder: Path, key, timeout: float) -> Words:
     argv = [cli.path, "publish", str(repo), "--walker", str(folder), "--lang", key.lang, "--run", key.run_id, "--json"]
     code, out, err = _run(argv, timeout)
+    if code == 3:
+        # A Walker bug: its message holds the exception's text (a Postgres message among them), never echoed.
+        logs = [line for line in err.strip().splitlines() if line.startswith("Log: ")]
+        raise WalkerPublishError("walker publish hit a bug; its traceback is in Walker's log:\n"
+                                 + ("\n".join(logs) or "(no log path on stderr)"))
     if code != 0:
-        what = {1: "was aborted", 2: "refused", 3: "hit a bug"}.get(code, f"failed (exit {code})")
+        what = {1: "was aborted", 2: "refused"}.get(code, f"failed (exit {code})")
         tail = "\n".join(err.strip().splitlines()[-STDERR_LINES:]) or "(nothing on stderr)"
         raise WalkerPublishError(f"walker publish {what}:\n{tail}")
     try:
         doc = json.loads(out)
     except ValueError:
         raise WalkerPublishError("walker publish --json: its output is not one JSON object") from None
-    words = parse(doc, run=key.run_id, lang=key.lang)
-    _answers[cache_key] = words
-    return words
+    return parse(doc, run=key.run_id, lang=key.lang)
 
 
 # parse
@@ -269,7 +294,9 @@ def parse(doc: object, *, run: str, lang: str) -> Words:
             raise _bad(f"{path}.number", f"a new number ({n} is there twice)")
         shorts[n] = {"rel": _str(s, "rel", path), **_words_of(s, path)}
     approved = _dict(doc.get("approved"), "approved")
-    final = approved["final"] if "final" in approved else approved.get("shorts")
+    if "final" not in approved and "shorts" not in approved:
+        raise _bad("approved.final", "there (nor its first name, `approved.shorts`)")
+    final = approved["final"] if "final" in approved else approved["shorts"]
     approved_out = {"words": _flag(approved.get("words"), "approved.words", True),
                     "final": _flag(final, "approved.final" if "final" in approved else "approved.shorts", True)}
     by = _dict(doc["problems_by"], "problems_by")
@@ -293,3 +320,114 @@ def parse(doc: object, *, run: str, lang: str) -> Words:
         problems_by=problems_by,
         warnings=_strs(doc.get("warnings", []), "warnings"),
     )
+
+
+# the path and the refusals (spec 4.4 and 5)
+
+STORE_UNREAD = "Walker could not read the shared store: walker store status says why"
+
+
+def _unreadable(w: Words) -> str:
+    return f"Walker's words cannot be read ({w.words}): {'; '.join(w.problems) or 'Walker gave no reason'}"
+
+
+def choose_path(w: Words, *, store_mode: bool) -> str:
+    """"walker" (Walker's words) or "today" (MetaTube's own path), by spec 4.4's table; anything else refuses."""
+    if store_mode and not (w.store_configured and w.store_read):
+        raise WalkerPublishError(STORE_UNREAD)
+    if w.words in UNREADABLE:
+        raise WalkerPublishError(_unreadable(w))
+    if w.words == "ok":
+        return "walker" if store_mode else "today"  # file mode: today's path, with a warning (spec 9)
+    return "today"  # "none": older episodes, also in a gated series
+
+
+def item_problems(w: Words, item: str | int) -> list[str]:
+    """The problems that block `item` ("video", "playlist" or a Short's number): the run's and the item's own."""
+    if w.problems_by is not None:
+        by = w.problems_by
+        own = by["shorts"].get(item, []) if isinstance(item, int) else by.get(item, [])
+        return [*by["run"], *own]
+    run: list[str] = []
+    shorts: dict[int, list[str]] = {}
+    for p in w.problems:
+        m = SHORT_PROBLEM.match(p)
+        if m:
+            shorts.setdefault(int(m[1]), []).append(p)
+        else:
+            run.append(p)
+    return [*run, *(shorts.get(item, []) if isinstance(item, int) else [])]
+
+
+def refusal(w: Words, item: str | int) -> str | None:
+    """Why `item` ("video", "playlist" or a Short's number) cannot be sent with Walker's words (spec 5), or None.
+    Warnings never refuse. The caller adds the prefix naming the episode, the language and the run, and checks the
+    cut's sha256 and MetaTube's lint of the built sidecar."""
+    if w.store_configured and not w.store_read:
+        return STORE_UNREAD  # approvals of null are "not gated" only once Walker read the store
+    if w.words in UNREADABLE:
+        return _unreadable(w)
+    problems = item_problems(w, item)
+    if item == "playlist":
+        if problems or w.playlist is None:
+            return "\n".join(f"the playlist's words are not ready: {p}"
+                             for p in problems or ["Walker gave no playlist"])
+        return None
+    if problems:
+        return "\n".join(f"not publishable: {p}" for p in problems)
+    lang, approved = w.lang, w.approved
+    if item == "video":
+        if approved["words"] is False:
+            return f"the words (publish/{lang}) are not approved: approve them in Walker Studio"
+        if approved["final"] is False:
+            return f"this run is not the approved final (final/{lang}): approve it in Walker Studio"
+        if w.cut is None:
+            return f"the cut (none) does not match Walker's record: walker fetch --run {w.run}, then try again"
+        if w.video is None:
+            return "Walker has no words for the video"
+        return None
+    if not isinstance(item, int) or isinstance(item, bool):
+        raise ValueError(f"not an item: {item!r}")
+    if approved["final"] is False:
+        return f"the Shorts are approved with the final (final/{lang}), which is not approved"
+    if item not in w.shorts:
+        return f"Walker has no words for Short {item}"
+    return None
+
+
+def item_words(w: Words, item: str | int) -> dict | None:
+    """Walker's words for `item`: {title, description, tags} (a playlist: {title, description}), or None."""
+    if item == "video":
+        return w.video
+    if item == "playlist":
+        return w.playlist
+    short = w.shorts.get(item)
+    return None if short is None else {k: short[k] for k in ("title", "description", "tags")}
+
+
+def build_sidecar(words: dict, *, lang: str, row: dict | None, defaults: dict,
+                  privacy: str | None = None, publish_at: str | None = None) -> dict:
+    """The sidecar sent for Walker's `words` in Walker's `lang`: the settings (privacy, category, made for kids,
+    publish_at) from MetaTube's draft `row` when there is one, else from `defaults` (config); the languages from
+    `lang`; `privacy` and `publish_at` override for this send. Keys in the Sidecar schema's order."""
+    settings = row or {}
+
+    def pick(k):
+        return settings[k] if settings.get(k) is not None else defaults.get(k)
+
+    when = publish_at if publish_at is not None else settings.get("publish_at")
+    code = youtube_language(lang)
+    out = {"title": words["title"], "description": words["description"],
+           "privacy": privacy if privacy is not None else pick("privacy")}
+    if when is not None:
+        out["publish_at"] = when
+    out.update({"tags": list(words["tags"]), "category_id": pick("category_id"), "default_language": code,
+                "default_audio_language": code, "made_for_kids": bool(pick("made_for_kids"))})
+    return out
+
+
+def unchanged(new: dict, last: dict | None) -> bool:
+    """Whether `new`'s title, description and tags (in order) are what was last sent; unknown (None) is a change."""
+    if last is None:
+        return False
+    return all(new.get(k) == last.get(k) for k in ("title", "description", "tags"))
