@@ -739,3 +739,180 @@ def test_walker_words_refusal_matches_the_trigger():
 
     sql = (Path(__file__).parents[1] / "src" / "metatube_helper" / "store" / "migrations" / "0004_words.sql")
     assert WALKER_WORDS_REFUSAL.replace("'", "''") in sql.read_text(encoding="utf-8")
+
+
+# -- walker-status and playlist-draft --walker (spec 9) -------------------------------------------------------------
+
+SHORT_FILES = {"video/shorts/cube-gs-ep1-short.mp4": b"s1", "video/shorts/cube-gs-ep1-short-2.mp4": b"s2"}
+
+
+def store_run_shorts(env, episode="ep1"):
+    """ep1's run R1 (or `episode`'s) with Shorts 1 and 2 in the store."""
+    from store_seed import seed_walker_run
+
+    name = f"cube-gs-{episode}"
+    files = {f"video/{name}.mp4": PLAIN, f"video/cinematic/{name}.mp4": CUT,
+             **{k.replace("cube-gs-ep1", name): v for k, v in SHORT_FILES.items()}}
+    seed_walker_run(env.db_url, "myrepo", "cube-gs", episode, "en", R1, files, shorts=[
+        {"number": 1, "title": "One", "rel_path": f"video/shorts/{name}-short.mp4"},
+        {"number": 2, "title": "Two", "rel_path": f"video/shorts/{name}-short-2.mp4"}])
+
+
+def status(capsys, env):
+    return run(capsys, "walker-status", str(env.src))
+
+
+def ep1(out):
+    return next(e for e in out["episodes"] if e["key"] == "ep1")
+
+
+def no_walker(monkeypatch, tmp_path):
+    from metatube_helper import walker_publish
+
+    empty = tmp_path / "nothing-on-the-path"
+    empty.mkdir(exist_ok=True)
+    monkeypatch.setenv("PATH", str(empty))
+    walker_publish.forget()
+
+
+def test_status_top_level_walker_block(env, capsys, fake_walker, monkeypatch, tmp_path):
+    store_run(env)
+    fake_walker(doc=doc())
+    code, out = status(capsys, env)
+    assert code == 0, out
+    assert out["walker"] == {"usable": True, "version": "2.7.0", "note": None}
+    no_walker(monkeypatch, tmp_path)
+    code, out = status(capsys, env)
+    assert code == 0, out
+    assert out["walker"] == {"usable": False, "version": None, "note": "walker is not on the PATH"}
+    r = ep1(out)["run"]
+    assert (r["words_from"], r["walker_words_available"], r["walker_sent"]) == ("metatube", False, None)
+    assert r["walker"] == {"note": "walker is not on the PATH"}
+
+
+def test_status_words_from_walker_for_new_run(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(warnings=["the hook is 13 s"]))
+    code, out = status(capsys, env)
+    assert code == 0, out
+    r = ep1(out)["run"]
+    assert (r["words_from"], r["walker_words_available"], r["walker_sent"]) == ("walker", True, None)
+    assert r["walker"] == {"cut": {"rel": "video/cinematic/cube-gs-ep1.mp4", "sha256": sha(CUT)},
+                           "approved": {"words": True, "final": True}, "problems": [],
+                           "warnings": ["the hook is 13 s"], "words": WORDS}
+
+
+def test_status_live_metatube_row_offers_adoption(env, capsys, fake_walker):
+    store_run(env)
+    live(env, "metatube", sidecar={**OLD, "category_id": "28"})
+    fake_walker(doc=doc())
+    code, out = status(capsys, env)
+    assert code == 0, out
+    e = ep1(out)
+    assert e["status"] == "live"
+    r = e["run"]
+    assert (r["words_from"], r["walker_words_available"], r["walker_sent"]) == ("metatube", True, None)
+
+
+def test_status_problems_scoped_per_short(env, capsys, fake_walker):
+    store_run_shorts(env)
+    fake_walker(doc=doc(shorts=[SHORT1, SHORT2],
+                        problems=["the gates are old", "the description has no chapters", "Short 2 has no hook"],
+                        problems_by={"run": ["the gates are old"], "video": ["the description has no chapters"],
+                                     "playlist": [], "shorts": {"2": ["Short 2 has no hook"]}}))
+    code, out = status(capsys, env)
+    assert code == 0, out
+    e = ep1(out)
+    assert e["run"]["walker"]["problems"] == ["the gates are old", "the description has no chapters"]
+    s1, s2 = e["shorts"]
+    assert s1["walker"]["problems"] == ["the gates are old"]
+    assert s2["walker"]["problems"] == ["the gates are old", "Short 2 has no hook"]
+    assert s1["walker"]["cut"] == {"rel": SHORT1["rel"]}
+    assert s1["walker"]["words"] == {k: SHORT1[k] for k in ("title", "description", "tags")}
+    assert (s1["words_from"], s1["walker_words_available"]) == ("walker", True)
+
+
+def test_status_not_yet_sent_after_set_video_id(env, capsys, fake_walker):
+    store_run(env)
+    register(env)
+    fake_walker(doc=doc())
+    code, out = run(capsys, "set-video-id", str(env.target), VID, "--source", str(env.src))
+    assert code == 0, out
+    r = ep1(status(capsys, env)[1])["run"]
+    assert (r["words_from"], r["walker_sent"]) == ("walker", False)
+    code, out = update(capsys, env, "--execute")
+    assert code == 0, out
+    r = ep1(status(capsys, env)[1])["run"]
+    assert (r["words_from"], r["walker_sent"]) == ("walker", True)
+
+
+def test_status_one_call_per_run(env, capsys, fake_walker):
+    store_run_shorts(env)
+    store_run_shorts(env, "ep2")
+    bin_dir = fake_walker(doc=doc(shorts=[SHORT1, SHORT2]))
+    code, out = status(capsys, env)
+    assert code == 0, out
+    got = calls(bin_dir)
+    assert len(got) == 2
+    assert sorted(Path(c[c.index("--walker") + 1]).name for c in got) == ["ep1", "ep2"]
+
+
+def test_status_walker_failure_is_a_note(env, capsys, fake_walker):
+    store_run(env)
+    live(env, "walker")
+    fake_walker(code=2, doc="", stderr="Error: no such run\n")
+    code, out = status(capsys, env)
+    assert code == 0, out
+    r = ep1(out)["run"]
+    assert (r["words_from"], r["walker_words_available"]) == ("walker", False)
+    assert r["walker"]["note"].startswith(PREFIX + "walker publish refused")
+
+
+def playlist_draft(capsys, env, *extra):
+    return run(capsys, "playlist-draft", str(env.src), "--walker", *extra)
+
+
+def test_playlist_draft_walker_uses_walker_playlist(env, capsys, fake_walker):
+    from metatube_helper.config import DEFAULTS
+
+    save_config(Config(channel_id="UCa", defaults={**DEFAULTS, "privacy": "unlisted"}))
+    store_run(env)
+    bin_dir = fake_walker(doc=doc(playlist={"title": "Cube in practice", "description": "The series, step by step."}))
+    code, out = playlist_draft(capsys, env)
+    assert code == 0, out
+    assert out["playlist"] == {"title": "Cube in practice", "description": "The series, step by step.",
+                               "privacy": "unlisted", "id": None, "added": []}
+    assert out["words_from"] == "walker"
+    got = calls(bin_dir)
+    assert len(got) == 1 and R1 in got[0] and Path(got[0][got[0].index("--walker") + 1]).name == "ep1"
+    assert status(capsys, env)[1]["playlist"]["title"] == "Cube in practice"
+
+
+@pytest.mark.parametrize("by,said", [
+    ({"playlist": ["the playlist has no description"]}, "the playlist has no description"),
+    ({"run": ["the gates could not be read"]}, "the gates could not be read"),
+])
+def test_playlist_draft_walker_playlist_problem_refused(env, capsys, fake_walker, by, said):
+    store_run(env)
+    problems_by = {"run": [], "video": [], "playlist": [], "shorts": {}, **by}
+    fake_walker(doc=doc(problems=[said], problems_by=problems_by))
+    code, out = playlist_draft(capsys, env)
+    assert code == 1
+    assert out["error"] == PREFIX + "the playlist's words are not ready: " + said
+    assert out["walker"]["problems"] == [said]
+    assert status(capsys, env)[1]["playlist"] is None
+
+
+def test_playlist_draft_walker_without_playlist_refused(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(playlist=None))
+    code, out = playlist_draft(capsys, env)
+    assert code == 1 and out["error"] == PREFIX + "the playlist's words are not ready: Walker gave no playlist"
+
+
+def test_playlist_draft_walker_without_walker_refused(env, capsys, monkeypatch, tmp_path):
+    store_run(env)
+    no_walker(monkeypatch, tmp_path)
+    code, out = playlist_draft(capsys, env)
+    assert code == 1
+    assert out["error"] == PREFIX + "the playlist's words are not ready: walker is not on the PATH"
