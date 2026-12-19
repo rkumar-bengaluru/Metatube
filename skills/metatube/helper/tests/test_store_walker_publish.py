@@ -647,7 +647,8 @@ def test_set_video_id_writes_walker_row(env, capsys, fake_walker):
     code, out = run(capsys, "set-video-id", str(env.target), VID, "--source", str(env.src))
     assert code == 0, out
     assert out["video_id"] == VID and out["words_from"] == "walker"
-    assert any("not approved" in w for w in out["warnings"])
+    said = "Walker's words are recorded, not sent; the next update refuses: the words"
+    assert any(w.startswith(said) for w in out["warnings"])
     vid, side, _ = row_of(env)
     assert vid == VID and words_col(env) == "walker"
     assert (side["title"], side["tags"], side["category_id"], side["privacy"]) == (WORDS["title"], WORDS["tags"],
@@ -671,3 +672,70 @@ def test_write_sidecar_on_walker_row_refused(env, capsys, fake_walker, tmp_path)
     assert code == 1
     assert out["error"] == "this video publishes Walker's words; change them in Walker's publish.yaml"
     assert row_of(env)[1]["title"] == WORDS["title"]
+
+
+@pytest.mark.parametrize("case", ["no_source", "walker_fails", "unreadable", "publish_doc_no_walker"])
+def test_update_metatube_row_never_needs_walker(env, capsys, fake_walker, monkeypatch, tmp_path, case):
+    live(env, "metatube", sidecar={"title": "New title", "category_id": "28"})
+    source = True
+    if case == "no_source":
+        fake_walker(doc=doc())
+        source = False
+    elif case == "walker_fails":
+        fake_walker(code=2, doc="", stderr="Error: no such run\n")
+    elif case == "unreadable":
+        fake_walker(doc=doc(words="unreadable", video=None, problems=["publish/en/publish.yaml: bad"]))
+    else:
+        from metatube_helper import walker_publish
+
+        store_run(env, publish_doc=True)
+        empty = tmp_path / "nothing-on-the-path"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+        walker_publish.forget()
+    code, out = update(capsys, env, "--execute", source=source)
+    assert code == 0, out
+    assert env.studio.calls == [["videos", "update", "--title", "New title", "--execute", "--", VID]]
+    assert len(out["warnings"]) == 1 and out["warnings"][0].startswith("Walker not consulted: " + PREFIX)
+    assert "walker_words_available" not in out and words_col(env) == "metatube"
+
+
+def test_update_short_empty_tags_names_the_short(env, capsys, fake_walker):
+    live(env, "walker", short=1, sidecar={**OLD, "category_id": "28"})
+    fake_walker(doc=doc(shorts=[{**SHORT1, "tags": []}]))
+    code, out = update(capsys, env, "--execute", target=short_target(env))
+    assert code == 1
+    assert out["error"] == PREFIX + ("Walker's words have no tags; MetaTube sends all three: fix Short 1's words in "
+                                     "Walker")
+    assert env.studio.calls == []
+
+
+def test_update_video_empty_description_names_publish_yaml(env, capsys, fake_walker):
+    live(env, "walker")
+    fake_walker(doc=doc(video={**WORDS, "description": ""}))
+    code, out = update(capsys, env, "--execute")
+    assert code == 1 and out["error"].endswith("fix publish.yaml in Walker") and env.studio.calls == []
+
+
+def test_adopt_store_failure_after_youtube_is_an_error(env, capsys, fake_walker, monkeypatch):
+    from metatube_helper.store import source as src_mod
+    from metatube_helper.store.settings import StoreError
+
+    live(env, "metatube", sidecar={**OLD, "category_id": "28"})
+    fake_walker(doc=doc())
+
+    def broken(*a, **k):
+        raise StoreError("the store refused the write (connection exception)")
+
+    monkeypatch.setattr(src_mod, "apply_walker_update", broken)
+    code, out = update(capsys, env, "--adopt-walker-words", "--execute")
+    assert code == 1 and out["recorded"] is False and env.studio.calls == [all_three(WORDS)]
+    assert out["error"].startswith("YouTube now has Walker's words, but the store's row still says MetaTube's")
+    assert "--adopt-walker-words --execute again" in out["error"] and words_col(env) == "metatube"
+
+
+def test_walker_words_refusal_matches_the_trigger():
+    from metatube_helper.store.rows import WALKER_WORDS_REFUSAL
+
+    sql = (Path(__file__).parents[1] / "src" / "metatube_helper" / "store" / "migrations" / "0004_words.sql")
+    assert WALKER_WORDS_REFUSAL.replace("'", "''") in sql.read_text(encoding="utf-8")
