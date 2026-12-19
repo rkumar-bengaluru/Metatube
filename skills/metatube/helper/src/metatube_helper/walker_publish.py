@@ -21,13 +21,17 @@ WORDS = ("ok", "none", "unreadable", "store_unread", "unsaved")
 UNREADABLE = ("unreadable", "store_unread", "unsaved")  # words that may exist but cannot be read: always refuse
 STDERR_LINES = 20
 SHORT_PROBLEM = re.compile(r"^Short (\d+)\b")  # fallback only, when problems_by is absent
-_VERSION = re.compile(r"^walker, version (\d+)\.(\d+)\.(\d+)$")
+# X.Y.Z, then any suffix (a pre-release `rc1`, `a2`, `b1`, `.dev3`; a `.post1`; a local `+g1a2b`): X.Y.Z is compared;
+# a pre-release of exactly MIN_VERSION counts as below it.
+_VERSION = re.compile(r"^walker, version (\d+)\.(\d+)\.(\d+)(\S*)$")
+_PRE_RELEASE = re.compile(r"^[.-]?(a|alpha|b|beta|c|rc|pre|preview|dev)\d*", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class WalkerCli:
     path: str
     version: tuple[int, int, int]
+    text: str = ""  # the version as `walker --version` said it, suffix and all
 
 
 @dataclass(frozen=True)
@@ -37,7 +41,7 @@ class Located:
 
     def payload(self) -> dict:
         return {"usable": self.cli is not None,
-                "version": ".".join(map(str, self.cli.version)) if self.cli else None,
+                "version": (self.cli.text or _text(self.cli.version)) if self.cli else None,
                 "note": self.note}
 
 
@@ -134,10 +138,12 @@ def _locate(timeout: float) -> Located:
         return Located(None, f"walker --version ({path}) said {said!r}, not a version MetaTube can read; "
                              f"MetaTube needs walker >= {_text(MIN_VERSION)}")
     version = (int(m[1]), int(m[2]), int(m[3]))
-    if version < MIN_VERSION:
-        return Located(None, f"walker {_text(version)} ({path}) is older than {_text(MIN_VERSION)}, "
+    text = out.strip().removeprefix("walker, version ")
+    pre_release = _PRE_RELEASE.match(m[4]) is not None
+    if (*version, not pre_release) < (*MIN_VERSION, True):
+        return Located(None, f"walker {text} ({path}) is older than {_text(MIN_VERSION)}, "
                              "which MetaTube needs to ask for a run's words")
-    return Located(WalkerCli(path=path, version=version), None)
+    return Located(WalkerCli(path=path, version=version, text=text), None)
 
 
 def _text(version: tuple[int, ...]) -> str:
@@ -170,10 +176,12 @@ def walker_args(source: Path, key) -> tuple[Path, Path]:
 
 
 def _repo(source: Path, subject: str) -> Path:
-    """The repo holding `source` when its name is the subject (Walker reads only the name), else an empty stand-in."""
+    """The repo holding `source` when its folder's name is exactly the subject (Walker reads only the name: a folder
+    named in another case, which Windows would find, makes Walker answer for another subject), else an empty
+    stand-in, which carries the exact subject."""
     for p in (source, *source.parents):
         if p.name == ".walker":
-            if os.path.normcase(p.parent.name) == os.path.normcase(subject):
+            if p.parent.name == subject:
                 return p.parent
             break
     stand_in = cache_dir() / "walker-repo" / subject

@@ -76,6 +76,14 @@ def test_locate_old_version(fake_walker):
     assert loc.payload()["usable"] is False
 
 
+@pytest.mark.parametrize("version", ["2.7.0rc1", "2.7.0a2", "2.7.0b1", "2.7.0.dev3", "2.6.9+g1a2b"])
+def test_locate_pre_release_of_2_7_0_is_older(fake_walker, version):
+    fake_walker(version=version)
+    loc = wp.locate()
+    assert loc.cli is None
+    assert version in loc.note and "older than 2.7.0" in loc.note
+
+
 def test_locate_unreadable_version(fake_walker):
     fake_walker(version="dev")
     loc = wp.locate()
@@ -83,7 +91,9 @@ def test_locate_unreadable_version(fake_walker):
     assert loc.note
 
 
-@pytest.mark.parametrize(("version", "want"), [("2.7.0", (2, 7, 0)), ("2.10.0", (2, 10, 0)), ("3.0.1", (3, 0, 1))])
+@pytest.mark.parametrize(("version", "want"), [("2.7.0", (2, 7, 0)), ("2.10.0", (2, 10, 0)), ("3.0.1", (3, 0, 1)),
+                                               ("2.7.1rc1", (2, 7, 1)), ("2.7.0+g1a2b", (2, 7, 0)),
+                                               ("2.8.0.dev3", (2, 8, 0)), ("2.7.0.post1", (2, 7, 0))])
 def test_locate_ok(fake_walker, version, want):
     fake_walker(version=version)
     loc = wp.locate()
@@ -110,11 +120,12 @@ def test_args_series_real_repo(tmp_path):
     assert folder == source / "ep1"
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="repo names compare case-insensitively only on Windows")
-def test_args_repo_name_case_insensitive_on_windows(tmp_path):
+def test_args_repo_name_in_another_case_uses_stand_in(tmp_path):
+    # Walker reads only the repo's folder name: a folder `aevis` would make it look for subject `aevis` (on Windows
+    # too), so only an exact name passes the real repo; the stand-in carries the exact subject.
     source = _series(tmp_path / "aevis" / ".walker" / "series" / "s1")
     repo, _ = wp.walker_args(source, _key(subject="AEVIS"))
-    assert repo == tmp_path / "aevis"
+    assert repo == Path(os.environ["METATUBE_CACHE"]) / "walker-repo" / "AEVIS"
 
 
 def test_args_series_stand_in(tmp_path):
