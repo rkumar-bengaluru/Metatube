@@ -406,3 +406,268 @@ def test_upload_walker_row_written_under_the_lock(env, capsys, fake_walker):
         code, out = upload(capsys, env, "--execute")
     assert code == 0 and out["busy"] is True and env.studio.calls == []
     assert row_of(env) is None  # busy: nothing was written
+
+
+# -- update, adoption, set-video-id, write-sidecar (spec 7, 8, 9) ----------------------------------------------------
+
+VID = "abcDEF12345"
+SHORT1 = {"number": 1, "rel": "video/shorts/cube-gs-ep1-short.mp4", "title": "Short one", "description": "One.",
+          "tags": ["cube", "short"]}
+SHORT2 = {"number": 2, "rel": "video/shorts/cube-gs-ep1-short-2.mp4", "title": "Short two", "description": "Two.",
+          "tags": ["cube"]}
+OLD = {"title": "MetaTube's title", "description": "MetaTube's description.", "tags": ["old", "tags"]}
+
+
+def live(env, words="metatube", short=None, sidecar=None):
+    """A live row of ep1 (or its Short `short`) on UCa holding `sidecar` (default Walker's WORDS), marked `words`."""
+    side = sidecar if sidecar is not None else {**WORDS, "category_id": "28"}
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id=VID if short is None else f"short{short}ID001", short=short,
+        sidecar=side)
+    if words == "walker":
+        with psycopg.connect(env.db_url, autocommit=True) as c:
+            c.execute("UPDATE metatube.publication SET words = 'walker' WHERE short_number IS NOT DISTINCT FROM %s",
+                      (short,))
+
+
+def sent_before(env, words, short=None, changed=("title", "description", "tags")):
+    """An `applied` revision of the row, as an earlier update that sent `words` leaves it."""
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        c.execute("INSERT INTO metatube.publication_revision (publication_id, kind, post_id, title, description, tags, "
+                  "platform_meta, changed, by) SELECT id, 'applied', post_id, %s, %s, %s, platform_meta, %s, 'test' "
+                  "FROM metatube.publication WHERE short_number IS NOT DISTINCT FROM %s",
+                  (words["title"], words["description"], words["tags"], list(changed), short))
+
+
+def short_target(env, n=1):
+    return env.run_dir / "shorts" / ("cube-gs-ep1-short.yaml" if n == 1 else f"cube-gs-ep1-short-{n}.yaml")
+
+
+def update(capsys, env, *extra, target=None, source=True):
+    argv = ["update", str(target or env.target), *(["--source", str(env.src)] if source else []), *extra]
+    return run(capsys, *argv)
+
+
+def all_three(words, video_id=VID, execute=True):
+    return ["videos", "update", "--title", words["title"], "--description", words["description"], "--tags",
+            ",".join(words["tags"]), *(["--execute"] if execute else []), "--", video_id]
+
+
+def test_update_walker_unchanged_no_call(env, capsys, fake_walker):
+    live(env, "walker")
+    sent_before(env, WORDS)
+    fake_walker(doc=doc())
+    for extra in ((), ("--execute",)):
+        code, out = update(capsys, env, *extra)
+        assert code == 0 and out["unchanged"] is True, out
+    assert env.studio.calls == []
+
+
+def test_update_walker_change_sends_all_three(env, capsys, fake_walker):
+    live(env, "walker")
+    before = {**WORDS, "title": "An older title"}
+    sent_before(env, before)
+    fake_walker(doc=doc())
+    code, out = update(capsys, env)
+    assert code == 0 and out["words_from"] == "walker", out
+    assert out["last_sent"] == before and out["new"] == WORDS and out["differs"] == ["title"]
+    assert env.studio.calls == [all_three(WORDS, execute=False)]
+    code, out = update(capsys, env, "--execute")
+    assert code == 0 and env.studio.calls[-1] == all_three(WORDS)
+
+
+def test_update_walker_resend_sends_all_three(env, capsys, fake_walker):
+    live(env, "walker")
+    sent_before(env, WORDS)
+    fake_walker(doc=doc())
+    code, out = update(capsys, env, "--resend", "--execute")
+    assert code == 0 and "unchanged" not in out and env.studio.calls == [all_three(WORDS)]
+
+
+def test_update_walker_cutover_only_sends_all_three(env, capsys, fake_walker):
+    live(env, "walker")  # the seeded row: only the cutover's baseline, no applied, no uploaded_at
+    fake_walker(doc=doc())
+    code, out = update(capsys, env, "--execute")
+    assert code == 0 and out["last_sent"] == "unknown" and out["differs"] == ["title", "description", "tags"]
+    assert env.studio.calls == [all_three(WORDS)]
+
+
+def test_update_walker_transaction_order(env, capsys, fake_walker, monkeypatch):
+    from metatube_helper.store import publications
+
+    live(env, "walker", sidecar={**OLD, "category_id": "28"})
+    fake_walker(doc=doc())
+    seen = []
+
+    def spy(name):
+        real = getattr(publications, name)
+
+        def wrapped(cur, *args, **kw):
+            cur.execute("SELECT current_setting('metatube.words_writer', true), txid_current()")
+            seen.append((name, *cur.fetchone()))
+            return real(cur, *args, **kw)
+        monkeypatch.setattr(publications, name, wrapped)
+
+    for name in ("write_metadata", "set_words", "record_applied"):
+        spy(name)
+    code, out = update(capsys, env, "--execute")
+    assert code == 0, out
+    assert [s[0] for s in seen] == ["write_metadata", "set_words", "record_applied"]
+    assert {s[1] for s in seen} == {"walker"} and len({s[2] for s in seen}) == 1
+
+
+def test_update_walker_records_applied(env, capsys, fake_walker):
+    live(env, "metatube", sidecar={**OLD, "category_id": "28"})
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        c.execute("UPDATE metatube.publication SET words = 'walker'")
+    fake_walker(doc=doc())
+    code, out = update(capsys, env, "--execute")
+    assert code == 0, out
+    assert revisions(env)[-1] == ("applied", VID, WORDS["title"], WORDS["description"], WORDS["tags"],
+                                  ["title", "description", "tags"])
+    side = row_of(env)[1]
+    assert (side["title"], side["description"], side["tags"], side["category_id"]) == (
+        WORDS["title"], WORDS["description"], WORDS["tags"], "28")
+    assert words_col(env) == "walker"
+    code, out = update(capsys, env, "--execute")  # what was sent is now known: nothing to send
+    assert code == 0 and out["unchanged"] is True and len(env.studio.calls) == 1
+
+
+def test_update_walker_ytstudio_fails_writes_nothing(env, capsys, fake_walker):
+    live(env, "walker", sidecar={**OLD, "category_id": "28"})
+    baseline = revisions(env)
+    fake_walker(doc=doc())
+    env.studio.returncode = 1
+    code, out = update(capsys, env, "--execute")
+    assert code == 1 and env.studio.calls == [all_three(WORDS)]
+    assert revisions(env) == baseline and row_of(env)[1]["title"] == OLD["title"]
+
+
+def test_update_walker_row_walker_gone_refuses(env, capsys, monkeypatch, tmp_path):
+    from metatube_helper import walker_publish
+
+    live(env, "walker")
+    empty = tmp_path / "nothing-on-the-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    walker_publish.forget()
+    code, out = update(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + ("this video is published with Walker's words; Walker gave none (walker is not "
+                                     "on the PATH)")
+    assert env.studio.calls == []
+    walker_publish.forget()
+
+
+def test_update_walker_row_words_none_refuses(env, capsys, fake_walker):
+    live(env, "walker")
+    fake_walker(doc=doc(words="none", video=None, problems=["no publish/en/publish.yaml"]))
+    code, out = update(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + ("this video is published with Walker's words; Walker gave none "
+                                     "(no publish/en/publish.yaml)")
+    assert env.studio.calls == []
+
+
+def test_update_metatube_row_ignores_walker(env, capsys, fake_walker):
+    live(env, "metatube", sidecar={"title": "New title", "category_id": "28"})
+    fake_walker(doc=doc())
+    code, out = update(capsys, env, "--execute")
+    assert code == 0, out
+    assert env.studio.calls == [["videos", "update", "--title", "New title", "--execute", "--", VID]]
+    assert out["walker_words_available"] is True
+    assert out["hint"] == f"update {env.target} --source {env.src} --adopt-walker-words"
+    assert words_col(env) == "metatube"
+
+
+def test_adopt_dry_run_shows_live_and_walker(env, capsys, fake_walker):
+    live(env, "metatube", sidecar={**OLD, "category_id": "28"})
+    sent_before(env, OLD)
+    fake_walker(doc=doc())
+    code, out = update(capsys, env, "--adopt-walker-words")
+    assert code == 0, out
+    assert out["adopt"] is True and out["last_sent"] == OLD and out["new"] == WORDS
+    assert out["differs"] == ["title", "description", "tags"]
+    assert env.studio.calls == [all_three(WORDS, execute=False)]
+    assert words_col(env) == "metatube" and row_of(env)[1]["title"] == OLD["title"]
+
+
+def test_adopt_execute_sends_all_three_and_marks_row(env, capsys, fake_walker):
+    live(env, "metatube", sidecar={**WORDS, "category_id": "28"})
+    sent_before(env, WORDS)  # even the same words: adopting always sends
+    fake_walker(doc=doc())
+    code, out = update(capsys, env, "--adopt-walker-words", "--execute")
+    assert code == 0, out
+    assert env.studio.calls == [all_three(WORDS)] and words_col(env) == "walker"
+    code, out = update(capsys, env, "--execute")  # from now on a plain update takes Walker's words
+    assert code == 0 and out["unchanged"] is True
+
+
+def test_adopt_without_walker_words_refused(env, capsys, fake_walker):
+    live(env, "metatube", sidecar={"title": "New title", "category_id": "28"})
+    fake_walker(doc=doc(words="none", video=None, problems=["no publish/en/publish.yaml"]))
+    code, out = update(capsys, env, "--adopt-walker-words", "--execute")
+    assert code == 1 and out["error"] == PREFIX + "nothing to adopt: no publish/en/publish.yaml"
+    assert env.studio.calls == [] and words_col(env) == "metatube"
+
+
+def test_update_short_uses_short_words(env, capsys, fake_walker):
+    live(env, "walker", short=1, sidecar={**OLD, "category_id": "28"})
+    fake_walker(doc=doc(shorts=[SHORT1, SHORT2]))
+    code, out = update(capsys, env, "--execute", target=short_target(env))
+    assert code == 0, out
+    assert env.studio.calls == [all_three(SHORT1, "short1ID001")]
+
+
+def test_update_short_refused_by_its_problem_only(env, capsys, fake_walker):
+    live(env, "walker", short=1, sidecar={**OLD, "category_id": "28"})
+    live(env, "walker", short=2, sidecar={**OLD, "category_id": "28"})
+    fake_walker(doc=doc(shorts=[SHORT1, SHORT2], problems=["the description has no chapters", "Short 2 has no hook"],
+                        problems_by={"run": [], "video": ["the description has no chapters"], "playlist": [],
+                                     "shorts": {"2": ["Short 2 has no hook"]}}))
+    code, out = update(capsys, env, "--execute", target=short_target(env, 2))
+    assert code == 1 and out["error"] == PREFIX + "not publishable: Short 2 has no hook"
+    assert env.studio.calls == []
+    code, out = update(capsys, env, "--execute", target=short_target(env, 1))
+    assert code == 0 and env.studio.calls == [all_three(SHORT1, "short1ID001")]
+
+
+def test_hand_upload_sends_all_three(env, capsys, fake_walker):
+    register(env)
+    fake_walker(doc=doc())
+    code, out = run(capsys, "set-video-id", str(env.target), VID, "--source", str(env.src))
+    assert code == 0, out
+    code, out = update(capsys, env, "--execute")
+    assert code == 0 and out["last_sent"] == "unknown" and env.studio.calls == [all_three(WORDS)]
+
+
+def test_set_video_id_writes_walker_row(env, capsys, fake_walker):
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "MetaTube's draft", "category_id": "27",
+                                                     "privacy": "unlisted"})
+    fake_walker(doc=doc(approved={"words": False, "final": True}))
+    code, out = run(capsys, "set-video-id", str(env.target), VID, "--source", str(env.src))
+    assert code == 0, out
+    assert out["video_id"] == VID and out["words_from"] == "walker"
+    assert any("not approved" in w for w in out["warnings"])
+    vid, side, _ = row_of(env)
+    assert vid == VID and words_col(env) == "walker"
+    assert (side["title"], side["tags"], side["category_id"], side["privacy"]) == (WORDS["title"], WORDS["tags"],
+                                                                                  "27", "unlisted")
+    assert "uploaded_at" not in side and env.studio.calls == [] and "_warnings" not in out
+    assert [r[0] for r in revisions(env)].count("applied") == 0
+
+
+def test_set_video_id_live_row_untouched(env, capsys, fake_walker):
+    live(env, "metatube", sidecar={"title": "Live title", "category_id": "28"})
+    bin_dir = fake_walker(doc=doc())
+    code, out = run(capsys, "set-video-id", str(env.target), VID, "--source", str(env.src))
+    assert code == 0, out
+    assert row_of(env)[1]["title"] == "Live title" and words_col(env) == "metatube" and calls(bin_dir) == []
+
+
+def test_write_sidecar_on_walker_row_refused(env, capsys, fake_walker, tmp_path):
+    live(env, "walker")
+    draft = write_p(tmp_path / "draft.yaml", 'title: "Another title"\ncategory_id: "28"\n')
+    code, out = run(capsys, "write-sidecar", str(env.target), "--from", str(draft), "--source", str(env.src))
+    assert code == 1
+    assert out["error"] == "this video publishes Walker's words; change them in Walker's publish.yaml"
+    assert row_of(env)[1]["title"] == WORDS["title"]

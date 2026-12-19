@@ -494,6 +494,27 @@ def put_walker_row(ctx, key, channel: str, sidecar: dict) -> str | None:
     return None
 
 
+def apply_walker_update(ctx, key, channel: str, video_id: str, words: dict, sent: dict) -> None:
+    """After YouTube took Walker's `words` ({title, description, tags}) for `video_id`: one transaction that names the
+    Walker writer and, in this order, writes them into the channel's row (its other fields kept; an `edited`
+    revision), marks it `words = 'walker'` and records the `applied` revision of `sent`. A row that no longer holds
+    `video_id` refuses, writing nothing."""
+    import psycopg
+
+    try:
+        with ctx.store.transaction() as cur:
+            cur.execute(publications.WALKER_WRITER)
+            dest = publications.destination_id(cur, channel, profile=ctx.profile)
+            found = publications.get(cur, dest, key, lock=True)
+            if found is None or found[1] != video_id:
+                raise StoreError(f"the store's row no longer holds video {video_id}; the update was not recorded")
+            publications.write_metadata(cur, dest, key, {**found[0], **words}, video_id)
+            publications.set_words(cur, dest, key, "walker")
+            publications.record_applied(cur, dest, key, sent)
+    except psycopg.Error as e:
+        raise plain_error(e, ctx.profile) from None
+
+
 def recover(staged_yaml: Path, original: bytes | None = None) -> Path | None:
     """Keep the sidecar ytstudio may have written to in `<cache>/recovered/` when it changed from what was staged
     (`original`) or cannot be read: a new id is never lost, even half-written."""
