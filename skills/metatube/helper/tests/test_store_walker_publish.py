@@ -1,0 +1,345 @@
+"""Store mode through `walker publish --json` (Walker >= 2.7.0): `upload` takes Walker's cut and words, refuses what
+Walker says is not ready, and falls back to MetaTube's own path only where the spec allows."""
+
+import json
+from pathlib import Path
+
+import psycopg
+import pytest
+from conftest import walker_doc
+
+from metatube_helper.config import Config, save_config
+from store_seed import blob_key, seed_blobs, seed_walker_run, sha
+from test_store_mode import R1, eps_home, row, source, write_p
+from test_store_publish import Studio, revisions, row_of, run, yt  # noqa: F401 - yt: the fixture
+
+pytestmark = pytest.mark.docker
+CUT = b"the cinematic cut"
+PLAIN = b"the plain cut"
+WORDS = {"title": "Cube in five minutes", "description": "What Cube does.",
+         "tags": ["cube", "semantic layer", "demo"]}
+PREFIX = f"Walker's words for ep1 en run {R1}: "
+
+
+@pytest.fixture
+def studio(monkeypatch):
+    from metatube_helper import cli
+
+    s = Studio()
+    monkeypatch.setattr(cli, "run_ytstudio", s)
+    monkeypatch.setattr(cli, "list_channel_videos", lambda profile, limit=50: [])
+    return s
+
+
+@pytest.fixture
+def env(configured_store, tmp_path, yt, studio):  # noqa: F811 - yt: the imported fixture
+    save_config(Config(channel_id="UCa"))
+    configured_store.src = source(tmp_path)
+    configured_store.run_dir = eps_home(tmp_path) / "ep1" / "video" / "en" / R1
+    configured_store.target = configured_store.run_dir / "cube-gs-ep1.yaml"
+    configured_store.studio = studio
+    return configured_store
+
+
+def doc(rel="video/cinematic/cube-gs-ep1.mp4", data=CUT, **over) -> dict:
+    """Walker's answer for ep1's run R1: its cut `rel` with `data`'s sha256, WORDS for the video."""
+    base = {"run": R1, "lang": "en", "cut": {"rel": rel, "sha256": sha(data)}, "video": dict(WORDS),
+            "shorts": [], "problems_by": {"run": [], "video": [], "playlist": [], "shorts": {}}}
+    return walker_doc(**{**base, **over})
+
+
+def store_run(env, files=None, publish_doc=False):
+    files = files if files is not None else {"video/cube-gs-ep1.mp4": PLAIN, "video/cinematic/cube-gs-ep1.mp4": CUT}
+    seed_walker_run(env.db_url, "myrepo", "cube-gs", "ep1", "en", R1, files)
+    seed_blobs(env.blob_connection, env.container, files)
+    if publish_doc:
+        with psycopg.connect(env.db_url, autocommit=True) as c:
+            c.execute("INSERT INTO walker.run_doc (run_id, name, body, sha256, machine) "
+                      "SELECT id, 'publish', '{}'::jsonb, 'x', 'm1' FROM walker.run WHERE run_id = %s", (R1,))
+
+
+def register(env, channel="UCa"):
+    """The channel as `channel register` leaves it, for a run that has no row yet."""
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        c.execute("INSERT INTO metatube.destination (platform, account_id, title) VALUES ('youtube', %s, %s)",
+                  (channel, channel.removeprefix("UC").upper()))
+
+
+def words_col(env, channel="UCa"):
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        got = c.execute("SELECT p.words FROM metatube.publication p JOIN metatube.destination d "
+                        "ON d.id = p.destination_id WHERE d.account_id = %s AND p.episode = 'ep1' "
+                        "AND p.short_number IS NULL AND p.status <> 'removed'", (channel,)).fetchone()
+    return got[0] if got else None
+
+
+def calls(bin_dir: Path) -> list[list[str]]:
+    f = bin_dir / "calls.jsonl"
+    return [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines()] if f.is_file() else []
+
+
+def upload(capsys, env, *extra, source=True):
+    argv = ["upload", str(env.run_dir), *(["--source", str(env.src)] if source else []), *extra]
+    return run(capsys, *argv)
+
+
+def test_upload_walker_dry_run_shows_words_and_cut(env, capsys, fake_walker):
+    write_p(env.run_dir / "cube-gs-ep1.mp4", "plain")
+    (env.run_dir / "cinematic").mkdir(parents=True)
+    (env.run_dir / "cinematic" / "cube-gs-ep1.mp4").write_bytes(CUT)
+    bin_dir = fake_walker(doc=doc(warnings=["the hook is 13 s"]))
+    code, out = upload(capsys, env)
+    assert code == 0, out
+    assert out["words_from"] == "walker" and out["executed"] is False
+    assert out["sidecar"]["title"] == WORDS["title"] and out["sidecar"]["tags"] == WORDS["tags"]
+    assert out["sidecar"]["default_language"] == "en" and out["sidecar"]["category_id"] == "28"
+    assert out["cut"] == {"rel": "video/cinematic/cube-gs-ep1.mp4", "sha256": sha(CUT), "here": True}
+    assert out["walker"]["approved"] == {"words": True, "final": True}
+    assert out["walker"]["warnings"] == ["the hook is 13 s"] and out["replaced_draft"] is False
+    assert env.studio.calls and "--execute" not in env.studio.calls[0]
+    assert env.studio.seen["cube-gs-ep1.mp4"] == CUT
+    assert not (env.run_dir / "cinematic" / "cube-gs-ep1.yaml").exists()
+    assert row_of(env) is None  # a dry run writes no row
+    argv = calls(bin_dir)[0]
+    assert argv[0] == "publish" and argv[2:] == ["--walker", str(env.src / "ep1"), "--lang", "en", "--run", R1,
+                                                 "--json"]
+
+
+def test_upload_walker_from_store(env, capsys, fake_walker, tmp_path):
+    store_run(env)
+    register(env)
+    fake_walker(doc=doc())
+    code, out = upload(capsys, env)
+    assert code == 0, out
+    assert out["upload"] is None and env.studio.calls == []
+    assert out["would_download"] == {"rel": "video/cinematic/cube-gs-ep1.mp4", "blob_key": blob_key(sha(CUT)),
+                                     "bytes": len(CUT)}
+    code, out = upload(capsys, env, "--execute")
+    assert code == 0, out
+    assert out["video_id"] == "NEWIDxxxxxx" and env.studio.seen["cube-gs-ep1.mp4"] == CUT
+    assert not env.run_dir.exists() and not (tmp_path / "_cache" / "blobs").exists()
+
+
+def test_upload_walker_presenter_cut_staged_with_thumbnail(env, capsys, fake_walker):
+    write_p(env.run_dir / "cube-gs-ep1.mp4", "plain")
+    write_p(env.run_dir / "cube-gs-ep1.jpg", "thumb")
+    (env.run_dir / "presenter").mkdir(parents=True)
+    (env.run_dir / "presenter" / "cube-gs-ep1-presenter.mp4").write_bytes(CUT)
+    register(env)
+    fake_walker(doc=doc(rel="video/presenter/cube-gs-ep1-presenter.mp4"))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 0, out
+    staged = Path(env.studio.calls[0][2])
+    assert staged.name == "cube-gs-ep1-presenter.mp4" and staged.parent != env.run_dir / "presenter"
+    assert env.studio.seen["cube-gs-ep1-presenter.mp4"] == CUT
+    assert env.studio.seen["cube-gs-ep1-presenter.jpg"] == b"thumb"
+    assert sorted((env.run_dir / "presenter").iterdir()) == [env.run_dir / "presenter" / "cube-gs-ep1-presenter.mp4"]
+    assert row_of(env)[0] == "NEWIDxxxxxx"
+
+
+def test_upload_walker_sha_mismatch_refused(env, capsys, fake_walker):
+    (env.run_dir / "cinematic").mkdir(parents=True)
+    (env.run_dir / "cinematic" / "cube-gs-ep1.mp4").write_bytes(b"another cut")
+    fake_walker(doc=doc())
+    msg = (PREFIX + "the cut video/cinematic/cube-gs-ep1.mp4 does not match Walker's record: "
+           f"walker fetch --run {R1}, then try again")
+    for extra in ((), ("--execute",)):
+        code, out = upload(capsys, env, *extra)
+        assert code == 1 and out["error"] == msg and "walker" in out
+    assert env.studio.calls == [] and row_of(env) is None
+
+
+def test_upload_walker_stored_sha_mismatch_refused_before_download(env, capsys, fake_walker, tmp_path):
+    store_run(env)
+    fake_walker(doc=doc(data=b"not what the store holds"))
+    for extra in ((), ("--execute",)):
+        code, out = upload(capsys, env, *extra)
+        assert code == 1 and "does not match Walker's record" in out["error"]
+    assert env.studio.calls == [] and row_of(env) is None
+
+
+def test_upload_walker_refused_when_final_false(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(approved={"words": True, "final": False}))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + "this run is not the approved final (final/en): approve it in Walker Studio"
+    assert out["walker"]["approved"] == {"words": True, "final": False}
+    assert env.studio.calls == [] and row_of(env) is None
+
+
+def test_store_unread_refuses(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(store={"configured": True, "read": False}, approved={"words": None, "final": None}))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + "Walker could not read the shared store: walker store status says why"
+    assert env.studio.calls == []
+
+
+def test_unreadable_words_refuses(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(words="unreadable", video=None, problems=["publish/en/publish.yaml: line 3: bad"]))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + ("Walker's words cannot be read (unreadable): publish/en/publish.yaml: line 3: "
+                                     "bad")
+    assert out["walker"]["problems"] == ["publish/en/publish.yaml: line 3: bad"] and env.studio.calls == []
+
+
+def test_upload_walker_video_problem_refuses(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(problems=["the description has no chapters"],
+                        problems_by={"run": [], "video": ["the description has no chapters"], "playlist": [],
+                                     "shorts": {}}))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1 and out["error"] == PREFIX + "not publishable: the description has no chapters"
+    assert env.studio.calls == []
+
+
+def test_upload_walker_lint_error_refuses(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(video={**WORDS, "title": "A <b>bold</b> title"}))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + "MetaTube's lint: title: YouTube rejects '<' and '>': fix publish.yaml in Walker"
+    assert env.studio.calls == []
+
+
+def test_upload_walker_replaces_draft_row(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "MetaTube's draft", "category_id": "27",
+                                                     "privacy": "unlisted"})
+    fake_walker(doc=doc())
+    code, out = upload(capsys, env)
+    assert code == 0 and out["replaced_draft"] is True
+    assert out["sidecar"]["title"] == WORDS["title"] and out["sidecar"]["privacy"] == "unlisted"
+    assert out["sidecar"]["category_id"] == "27"
+    assert row_of(env)[1]["title"] == "MetaTube's draft" and words_col(env) == "metatube"  # a dry run writes nothing
+    code, out = upload(capsys, env, "--execute")
+    assert code == 0 and out["replaced_draft"] is True and out["video_id"] == "NEWIDxxxxxx"
+    assert row_of(env)[1]["title"] == WORDS["title"] and words_col(env) == "walker"
+
+
+def test_upload_walker_records_what_was_sent(env, capsys, fake_walker):
+    store_run(env)
+    register(env)
+    fake_walker(doc=doc())
+    code, out = upload(capsys, env, "--execute")
+    assert code == 0, out
+    assert words_col(env) == "walker"
+    vid, side, posted = row_of(env)
+    assert vid == "NEWIDxxxxxx" and posted is not None
+    assert (side["title"], side["description"], side["tags"]) == (WORDS["title"], WORDS["description"],
+                                                                   WORDS["tags"])
+    posted_revs = [r for r in revisions(env) if r[0] == "posted"]
+    assert len(posted_revs) == 1
+    assert posted_revs[0][2:5] == (out["sidecar"]["title"], out["sidecar"]["description"], out["sidecar"]["tags"])
+    staged_yaml = env.studio.seen["cube-gs-ep1.yaml"].decode("utf-8")
+    assert WORDS["title"] in staged_yaml and "semantic layer" in staged_yaml
+
+
+def test_upload_walker_flags_override_privacy(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "draft", "category_id": "28", "privacy": "private"})
+    fake_walker(doc=doc())
+    code, out = upload(capsys, env, "--privacy", "public")
+    assert code == 0 and out["sidecar"]["privacy"] == "public"
+    code, out = upload(capsys, env, "--publish-at", "2099-01-01T10:00:00+05:30")
+    assert code == 0 and out["sidecar"]["publish_at"] == "2099-01-01T10:00:00+05:30"
+    assert out["sidecar"]["privacy"] == "private"
+
+
+def test_upload_without_source_refused_when_walker_usable(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "t", "category_id": "28"})
+    bin_dir = fake_walker(doc=doc())
+    code, out = upload(capsys, env, "--execute", source=False)
+    assert code == 1
+    assert out["error"] == PREFIX + ("pass --source SOURCE (the Walker source folder): MetaTube asks Walker for this "
+                                     "run's words")
+    assert env.studio.calls == [] and calls(bin_dir) == []
+
+
+def test_upload_old_walker_is_today(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "New title", "category_id": "28"})
+    bin_dir = fake_walker(version="2.6.0")
+    code, out = upload(capsys, env, "--execute")
+    assert code == 0 and out["video_id"] == "NEWIDxxxxxx" and "words_from" not in out
+    assert out["walker"]["usable"] is False and "2.6.0" in out["walker"]["note"]
+    assert calls(bin_dir) == [] and env.studio.seen["cube-gs-ep1.mp4"] == PLAIN
+    assert row_of(env)[1]["title"] == "New title" and words_col(env) == "metatube"
+
+
+def test_upload_answer_without_new_keys_is_today(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "New title", "category_id": "28"})
+    old = {k: v for k, v in doc().items() if k not in ("words", "store", "problems_by")}
+    fake_walker(doc=old)
+    code, out = upload(capsys, env)
+    assert code == 0 and "words_from" not in out and out["walker"]["usable"] is False
+
+
+def test_upload_publish_doc_without_walker_refused(env, capsys, monkeypatch, tmp_path):
+    store_run(env, publish_doc=True)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "New title", "category_id": "28"})
+    empty = tmp_path / "nothing-on-the-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    from metatube_helper import walker_publish
+
+    walker_publish.forget()
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + ("this run has Walker's publishing record: install Walker >= 2.7.0 on this "
+                                     "machine")
+    assert out["walker"]["usable"] is False and env.studio.calls == []
+    walker_publish.forget()
+
+
+def test_upload_publish_doc_with_old_walker_refused(env, capsys, fake_walker):
+    store_run(env, publish_doc=True)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "New title", "category_id": "28"})
+    fake_walker(version="2.6.0")
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1 and "install Walker >= 2.7.0" in out["error"] and env.studio.calls == []
+
+
+def test_upload_words_none_is_today_with_hint(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "New title", "category_id": "28"})
+    hint = "no publish/en/publish.yaml: walker publish draft writes one"
+    fake_walker(doc=doc(words="none", video=None, approved={"words": None, "final": True}, problems=[hint],
+                        problems_by={"run": [], "video": [hint], "playlist": [], "shorts": {}}))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 0 and out["video_id"] == "NEWIDxxxxxx" and "words_from" not in out
+    assert out["walker"]["usable"] is True and out["walker"]["words"] == "none"
+    assert out["walker"]["hint"] == [hint]
+    assert env.studio.seen["cube-gs-ep1.mp4"] == PLAIN
+    assert row_of(env)[1]["title"] == "New title" and words_col(env) == "metatube"
+
+
+def test_upload_words_none_without_row_refused_as_today(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(words="none", video=None))
+    code, out = upload(capsys, env)
+    assert code == 1 and "no sidecar for this video on channel UCa" in out["error"]
+
+
+def test_upload_walker_error_refuses(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "New title", "category_id": "28"})
+    fake_walker(code=2, doc="", stderr="Error: no run 20261201-100000 for ep1\n")
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + "walker publish refused:\nError: no run 20261201-100000 for ep1"
+    assert env.studio.calls == [] and words_col(env) == "metatube"
+
+
+def test_upload_walker_skips_live_row_without_asking(env, capsys, fake_walker):
+    store_run(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, video_id="abcDEF12345", sidecar={"title": "t"})
+    bin_dir = fake_walker(doc=doc())
+    code, out = upload(capsys, env, "--execute")
+    assert code == 0 and out["skipped_live"] is True and calls(bin_dir) == [] and env.studio.calls == []

@@ -406,10 +406,35 @@ def run_video_file(ctx, key, folder: Path) -> tuple[str, walker_read.StoredFile 
     raise StoreError(f"run {key.run_id} has no video here or in the store")
 
 
-def stage_upload(ctx, key, video: Path, stored, sidecar: dict, into: Path) -> Path:
+class CutMismatch(StoreError):
+    """The cut to upload is not the file Walker recorded (its sha256 differs, or it is neither here nor stored)."""
+
+
+def stored_file_at(ctx, key, rel: str) -> walker_read.StoredFile | None:
+    """The stored file of `key`'s synced run at `rel` (a `rel_path` such as `video/presenter/x.mp4`); None when the
+    run or the file is not in the store."""
+    run = next((r for r in walker_read.runs(ctx.store, key.subject, key.series, key.episode, key.lang)
+                if r.key.run_id == key.run_id), None)
+    return run.file_at(rel) if run else None
+
+
+def _sha256_of(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def stage_upload(ctx, key, video: Path, stored, sidecar: dict, into: Path, *,
+                 thumbs_from: Path | None = None, sha256: str | None = None) -> Path:
     """Put a run's video and its sidecar (from the row) in `into` for an upload that must not touch the run folder:
-    the video copied when it is here, else downloaded from the store (never through the cache); its thumbnails
-    copied when the run folder is here. Returns the staged video."""
+    the video copied when it is here, else downloaded from the store (never through the cache); the thumbnails of
+    `thumbs_from` (default: the video itself), when they are here, copied beside it under its name. With `sha256` (the
+    cut Walker recorded) a stored file must have been recorded with it before anything is downloaded, and a copy is
+    hashed after copying; a mismatch leaves no copy and raises `CutMismatch`. Returns the staged video."""
     import shutil
 
     from metatube_helper.store.blobs import download
@@ -418,16 +443,55 @@ def stage_upload(ctx, key, video: Path, stored, sidecar: dict, into: Path) -> Pa
     dest = into / video.name
     if video.is_file():
         shutil.copy2(video, dest)
+        if sha256 is not None and _sha256_of(dest) != sha256:
+            dest.unlink(missing_ok=True)
+            raise CutMismatch(f"{video} is not the cut Walker recorded (sha256 differs)")
     elif stored is not None:
+        if sha256 is not None and stored.sha256 != sha256:
+            raise CutMismatch(f"the store's {stored.rel_path} is not the cut Walker recorded (sha256 differs)")
         download(ctx.blobs, stored, dest)
+    elif sha256 is not None:
+        raise CutMismatch(f"the cut of run {key.run_id} is neither here nor in the store")
     else:
         raise StoreError(f"the video of run {key.run_id} is neither here nor in the store")
+    source = Path(thumbs_from) if thumbs_from is not None else video
     for ext in (".jpg", ".png"):
-        thumb = video.with_suffix(ext)
+        thumb = source.with_suffix(ext)
         if thumb.is_file():
-            shutil.copy2(thumb, into / thumb.name)
+            shutil.copy2(thumb, into / f"{dest.stem}{ext}")
     write_sidecar(dest.with_suffix(".yaml"), file_order(sidecar))
     return dest
+
+
+def row_words(ctx, key, channel: str) -> str | None:
+    """Whose words the channel's row for `key` publishes ('metatube' or 'walker'); None when there is no row."""
+    with ctx.store.snapshot() as cur:
+        dest = publications.find_destination(cur, channel)
+        return None if dest is None else publications.words_of(cur, dest, key)
+
+
+def put_walker_row(ctx, key, channel: str, sidecar: dict) -> str | None:
+    """Write Walker's words (`sidecar`, as built for an upload) into the channel's row for `key` and mark it
+    `words = 'walker'`, in one transaction that names the Walker writer. A row that already holds a post id is left
+    as it is and its id returned (another process uploaded it); else None."""
+    import psycopg
+
+    from metatube_helper.platforms import youtube
+
+    body = sidecar_json(sidecar)
+    try:
+        with ctx.store.transaction() as cur:
+            cur.execute(publications.WALKER_WRITER)
+            dest = publications.destination_id(cur, channel, profile=ctx.profile)
+            found = publications.get(cur, dest, key, lock=True)
+            if found is not None and found[1]:
+                return found[1]
+            if found is None or not youtube.same_metadata(found[0], body):
+                publications.write_metadata(cur, dest, key, body, None)
+            publications.set_words(cur, dest, key, "walker")
+    except psycopg.Error as e:
+        raise plain_error(e, ctx.profile) from None
+    return None
 
 
 def recover(staged_yaml: Path, original: bytes | None = None) -> Path | None:
