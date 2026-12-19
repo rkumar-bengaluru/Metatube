@@ -343,3 +343,66 @@ def test_upload_walker_skips_live_row_without_asking(env, capsys, fake_walker):
     bin_dir = fake_walker(doc=doc())
     code, out = upload(capsys, env, "--execute")
     assert code == 0 and out["skipped_live"] is True and calls(bin_dir) == [] and env.studio.calls == []
+
+
+def walker_draft(env):
+    """A row holding Walker's words without a post id: an earlier Walker upload that did not finish."""
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": WORDS["title"], "category_id": "28"})
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        c.execute("UPDATE metatube.publication SET words = 'walker'")
+
+
+def test_walker_row_with_words_none_refused(env, capsys, fake_walker):
+    store_run(env)
+    walker_draft(env)
+    fake_walker(doc=doc(words="none", video=None, problems=["no publish/en/publish.yaml"]))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + ("this video is published with Walker's words; Walker gave none "
+                                     "(no publish/en/publish.yaml)")
+    assert env.studio.calls == []
+
+
+def test_walker_row_without_walker_refused(env, capsys, monkeypatch, tmp_path):
+    from metatube_helper import walker_publish
+
+    store_run(env)
+    walker_draft(env)
+    empty = tmp_path / "nothing-on-the-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    walker_publish.forget()
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + ("this video is published with Walker's words; Walker gave none (walker is not "
+                                     "on the PATH)")
+    assert env.studio.calls == []
+    walker_publish.forget()
+
+
+def test_upload_walker_lint_errors_said_once(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc(video={**WORDS, "title": "A <b> title", "description": "a > b"}))
+    code, out = upload(capsys, env, "--execute")
+    assert code == 1
+    assert out["error"] == PREFIX + ("failed MetaTube's lint:\ntitle: YouTube rejects '<' and '>': fix publish.yaml "
+                                     "in Walker\ndescription: YouTube rejects '<' and '>': fix publish.yaml in Walker")
+
+
+def test_upload_walker_pruned_run_warns_no_thumbnail(env, capsys, fake_walker):
+    store_run(env)
+    fake_walker(doc=doc())
+    code, out = upload(capsys, env)
+    assert code == 0 and "no thumbnail: the plain cut's folder is not on this machine" in out["warnings"]
+
+
+def test_upload_walker_row_written_under_the_lock(env, capsys, fake_walker):
+    store_run(env)
+    register(env)
+    fake_walker(doc=doc())
+    lock = f"metatube.upload UCa myrepo/cube-gs/ep1/en/{R1}"
+    with psycopg.connect(env.db_url, autocommit=True) as other:
+        other.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock,))
+        code, out = upload(capsys, env, "--execute")
+    assert code == 0 and out["busy"] is True and env.studio.calls == []
+    assert row_of(env) is None  # busy: nothing was written
