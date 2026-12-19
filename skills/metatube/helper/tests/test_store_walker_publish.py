@@ -636,6 +636,17 @@ def test_set_video_id_writes_walker_row(env, capsys, fake_walker):
     assert [r[0] for r in revisions(env)].count("applied") == 0
 
 
+def test_set_video_id_refused_leaves_the_draft_as_it_was(env, capsys, fake_walker):
+    """Walker's words and the id are written in one transaction: a refused id leaves MetaTube's draft untouched."""
+    row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "MetaTube's draft", "category_id": "27"})
+    write_p(env.target, 'title: "MetaTube\'s draft"\ncategory_id: "27"\nvideo_id: zzzOTHER123\n')
+    fake_walker(doc=doc())
+    code, out = run(capsys, "set-video-id", str(env.target), VID, "--source", str(env.src))
+    assert code == 1 and "zzzOTHER123" in out["error"], out
+    vid, side, _ = row_of(env)
+    assert (vid, side["title"], words_col(env)) == (None, "MetaTube's draft", "metatube")
+
+
 def test_set_video_id_live_row_untouched(env, capsys, fake_walker):
     live(env, "metatube", sidecar={"title": "Live title", "category_id": "28"})
     bin_dir = fake_walker(doc=doc())
@@ -856,6 +867,35 @@ def test_status_unknown_is_never_metatube(env, capsys, fake_walker, case):
     r = ep1(out)["run"]
     assert (r["words_from"], r["walker_words_available"], r["walker_sent"]) == ("unknown", False, None)
     assert r["walker"]["note"].startswith(PREFIX)
+
+
+NO_SHORT2 = {"run": [], "video": [], "playlist": [], "shorts": {"2": ["Short 2 has no words in publish.yaml"]}}
+
+
+def test_status_short_without_walker_words_is_unknown(env, capsys, fake_walker):
+    """Walker's words are ok but it has none for Short 2: the Short is `unknown`, never MetaTube's to draft."""
+    store_run_shorts(env)
+    fake_walker(doc=doc(shorts=[SHORT1], problems=["Short 2 has no words in publish.yaml"], problems_by=NO_SHORT2))
+    code, out = status(capsys, env)
+    assert code == 0, out
+    s1, s2 = ep1(out)["shorts"]
+    assert (s1["words_from"], s1["walker_words_available"]) == ("walker", True)
+    assert (s2["words_from"], s2["walker_words_available"], s2["walker_sent"]) == ("unknown", False, None)
+    assert s2["walker"]["refusal"] == "not publishable: Short 2 has no words in publish.yaml"
+    assert "refusal" not in s1["walker"]
+
+
+def test_set_video_id_short_without_walker_words_refused(env, capsys, fake_walker):
+    """A hand-uploaded Short Walker has no words for is refused, never recorded on MetaTube's draft."""
+    store_run_shorts(env)
+    row(env.db_url, "UCa", "ep1", "en", R1, short=2, sidecar={"title": "MetaTube's draft", "category_id": "28"})
+    fake_walker(doc=doc(shorts=[SHORT1], problems=["Short 2 has no words in publish.yaml"], problems_by=NO_SHORT2))
+    code, out = run(capsys, "set-video-id", str(short_target(env, 2)), "short2ID001", "--source", str(env.src))
+    assert code == 1, out
+    assert out["error"] == PREFIX + "not publishable: Short 2 has no words in publish.yaml"
+    with psycopg.connect(env.db_url, autocommit=True) as c:
+        got = c.execute("SELECT post_id, words FROM metatube.publication WHERE short_number = 2").fetchall()
+    assert got == [(None, "metatube")]
 
 
 def test_status_live_metatube_row_stays_metatube_when_walker_fails(env, capsys, fake_walker):

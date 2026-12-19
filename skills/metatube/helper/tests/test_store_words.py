@@ -171,6 +171,42 @@ def test_trigger_allows_walker_writer(store):
         pubs.write_metadata(cur, dest, KEY, {**LIVE, "title": "again"}, "abc")
 
 
+POST_ID_REFUSED = ("a draft of Walker's words takes video new1 only from MetaTube 2.1.0 or later, which uploads "
+                   "Walker's cut")
+
+
+@pytest.mark.docker
+def test_trigger_refuses_post_id_on_walker_draft(store):
+    """A MetaTube 2.0.0 machine (no Walker writer) cannot upload a leftover draft of Walker's words: it would send the
+    plain cut."""
+    draft = _pub(store, None)
+    dest = _dest(store)
+    with store.transaction() as cur:
+        pubs.set_words(cur, dest, KEY, "walker")
+    with pytest.raises(psycopg.errors.RaiseException) as e, store.transaction() as cur:
+        pubs.write_metadata(cur, dest, KEY, LIVE, "new1")  # the words unchanged: only the post id
+    assert str(plain_error(e.value)) == POST_ID_REFUSED
+    with store.transaction() as cur:
+        cur.execute("SELECT post_id FROM metatube.publication WHERE id = %s", (draft,))
+        assert cur.fetchone() == (None,)
+    with store.transaction() as cur:
+        cur.execute(pubs.WALKER_WRITER)
+        pubs.write_metadata(cur, dest, KEY, LIVE, "new1")
+    with store.transaction() as cur:
+        cur.execute("SELECT post_id, words FROM metatube.publication WHERE id = %s", (draft,))
+        assert cur.fetchone() == ("new1", "walker")
+
+
+@pytest.mark.docker
+def test_trigger_post_id_on_metatube_draft_needs_no_writer(store):
+    draft = _pub(store, None)
+    with store.transaction() as cur:
+        pubs.write_metadata(cur, _dest(store), KEY, LIVE, "new1")
+    with store.transaction() as cur:
+        cur.execute("SELECT post_id, words FROM metatube.publication WHERE id = %s", (draft,))
+        assert cur.fetchone() == ("new1", "metatube")
+
+
 @pytest.mark.docker
 def test_trigger_ignores_metatube_rows(store):
     pid = _pub(store)

@@ -249,7 +249,16 @@ def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
         walker = _hand_upload_row(a, key, ctx, channel)
         if isinstance(walker, int):
             return walker
-        set_row_video_id(ctx, key, channel, video_id, file=_mirror_file(a, sidecar, channel))
+        words, pre = walker.pop("_walker_words", None), walker.pop("_prefix", "")
+        try:
+            wrote = set_row_video_id(ctx, key, channel, video_id, file=_mirror_file(a, sidecar, channel),
+                                     walker_words=words)
+        except StoreError as exc:
+            if words is None:
+                raise
+            return _walker_refused(_WalkerRefusal(pre + str(exc), walker["walker"]))
+        if words is not None and not wrote:
+            walker = {}  # it went live meanwhile, its ids agreeing: the row is left as it was
     except ChannelMismatch as exc:
         return _error(str(exc))
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
@@ -261,8 +270,10 @@ def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
 
 def _hand_upload_row(a: argparse.Namespace, key, ctx, channel: str) -> dict | int:
     """Before set-video-id records a hand upload's id (spec 9): when the key has no row or only a draft, and Walker
-    has words for the item, the row is written from them (`words = 'walker'`). Approval is not checked (recording an
-    id sends nothing): a warning says what the next update would refuse. A live row is left as it is. Returns the
+    has words for the item, the row is written from them (`words = 'walker'`). When Walker has the run's words but
+    none for the item (a Short it reports a problem for), refused: never recorded on MetaTube's draft. Approval is not
+    checked (recording an id sends nothing): a warning says what the next update would refuse. A live row is left as
+    it is. Returns the
     payload's additions (`_warnings` for its warnings), or an exit code when refused."""
     from metatube_helper import walker_publish as wp
     from metatube_helper.store import source
@@ -276,6 +287,9 @@ def _hand_upload_row(a: argparse.Namespace, key, ctx, channel: str) -> dict | in
         return _walker_refused(exc)
     item, pre, block = _item(key), _walker_prefix(key), _walker_block(located, w)
     words = wp.item_words(w, item) if path == "walker" else None
+    if words is None and path == "walker":  # Walker owns the run's words and has none for this item: never MetaTube's
+        why = wp.refusal(w, item, store_mode=True) or f"Walker has no words for {item}"
+        return _walker_refused(_WalkerRefusal(pre + why, block))
     if words is None:
         if got is not None and source.row_words(ctx, key, channel) == "walker":
             why = _walker_none(located, w, path, item)
@@ -288,17 +302,13 @@ def _hand_upload_row(a: argparse.Namespace, key, ctx, channel: str) -> dict | in
         fixes = [f"{e}: {_fix_in_walker(item)}" for e in checked.errors]
         return _walker_refused(_WalkerRefusal(pre + (f"MetaTube's lint: {fixes[0]}" if len(fixes) == 1 else
                                                      "failed MetaTube's lint:\n" + "\n".join(fixes)), block))
-    try:
-        live = source.put_walker_row(ctx, key, channel, sidecar)
-    except StoreError as exc:
-        return _walker_refused(_WalkerRefusal(pre + str(exc), block))
-    if live:
-        return {}  # it went live meanwhile: set_row_video_id says whether the ids agree
     warnings = list(checked.warnings)
     why = wp.refusal(w, item, store_mode=True)
     if why:
         warnings.append(f"Walker's words are recorded, not sent; the next update refuses: {why}")
-    return {"words_from": "walker", "walker": block, "_warnings": warnings}
+    # written by set_row_video_id with the id, in one transaction: a refused id leaves the draft as it was
+    return {"words_from": "walker", "walker": block, "_warnings": warnings, "_walker_words": sidecar,
+            "_prefix": pre}
 
 
 def cmd_set_video_id(a: argparse.Namespace) -> int:
@@ -821,14 +831,16 @@ def _upload_walker(a: argparse.Namespace, folder: Path, key, ctx, w, *, channel:
 
     return _upload_send(a, key, ctx, channel=channel, base=base, warnings=warnings, video=local,
                         target_yaml=folder / f"{stem or local.stem}.yaml", mirror=None, stage=stage,
-                        under_lock=write_row, recorded=recorded)
+                        under_lock=write_row, recorded=recorded, walker=True)
 
 
 def _upload_send(a: argparse.Namespace, key, ctx, *, channel: str, base: dict, warnings: list[str], video: Path,
-                 target_yaml: Path, mirror: Path | None, stage, under_lock=None, recorded=None) -> int:
+                 target_yaml: Path, mirror: Path | None, stage, under_lock=None, recorded=None,
+                 walker: bool = False) -> int:
     """The upload itself: stage (`stage(into)`, or in place when `stage` is None), then, with --execute, take the
     lock, write the row (`under_lock`, which returns a post id when the row went live meanwhile), re-read it, upload
-    and record the new id (the sidecar `recorded(back)`, default what ytstudio wrote back)."""
+    and record the new id (the sidecar `recorded(back)`, default what ytstudio wrote back; `walker`: as the Walker
+    writer, which the trigger asks of a post id on a row of Walker's words)."""
     import tempfile
     from contextlib import ExitStack
     from types import SimpleNamespace
@@ -881,7 +893,7 @@ def _upload_send(a: argparse.Namespace, key, ctx, *, channel: str, base: dict, w
                     if not ctx.store.holds_lock(lock):  # still written: set_row_video_id refuses another's id safely
                         warnings.append("the upload lock was lost during the upload")
                     source.set_row_video_id(ctx, key, channel, new_id, file=mirror,
-                                            sidecar=recorded(back) if recorded is not None else back)
+                                            sidecar=recorded(back) if recorded is not None else back, walker=walker)
         except BaseException as exc:  # Ctrl-C included: a new id must never be lost
             kept = source.recover(staged_yaml, original)
             if kept is None:
@@ -1206,7 +1218,8 @@ def _walker_view(a: argparse.Namespace, src: WalkerSource, st: EpisodeState, lan
     """walker-status' fields for an episode's chosen run and each of its Shorts (spec 9): `{"run": {...} or None,
     "shorts": {number: {...}}}`, each with `words_from` (whose words it uses or would use: a row's marker, a live
     row's MetaTube words, `unknown` when Walker could not be asked or refused, else Walker's when Walker has words for
-    it; `metatube` only when Walker is not usable and the run has no publishing record), `walker_words_available`,
+    it; `unknown` too when Walker has the run's words but none for the item, its block then carrying `refusal`;
+    `metatube` only when Walker is not usable or has no words for the run), `walker_words_available`,
     `walker_sent` (None unless the row publishes Walker's words and Walker gives them now; false while they are not
     yet sent, or Walker's have changed since) and `walker` (`{cut, approved, problems, warnings, words}`, the problems scoped to the item; `{note}` when Walker could
     not be asked). Walker's answer is asked once per run (`ask` caches it)."""
@@ -1228,8 +1241,8 @@ def _walker_view(a: argparse.Namespace, src: WalkerSource, st: EpisodeState, lan
             words_from = "walker"
         elif live[slot]:
             words_from = "metatube"  # live on MetaTube's words until adopted (an update never needs Walker)
-        elif refused:
-            words_from = "unknown"  # never "metatube": the skill must not draft what Walker may own
+        elif refused or (path == "walker" and text is None):
+            words_from = "unknown"  # never "metatube": the skill must not draft what Walker may own (or owns)
         else:
             words_from = "walker" if text is not None else "metatube"
         sent = None
@@ -1244,6 +1257,8 @@ def _walker_view(a: argparse.Namespace, src: WalkerSource, st: EpisodeState, lan
                 cut = {"rel": w.shorts[item]["rel"]} if item in w.shorts else None
             block = {"cut": cut, "approved": w.approved, "problems": wp.item_problems(w, item),
                      "warnings": w.warnings, "words": text}
+            if path == "walker" and text is None:  # Walker owns the run's words, none for this item: say why
+                block["refusal"] = wp.refusal(w, item, store_mode=True) or f"Walker has no words for {item}"
         view = {"words_from": words_from, "walker_words_available": text is not None, "walker_sent": sent,
                 "walker": block}
         if slot == "run":

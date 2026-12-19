@@ -309,17 +309,37 @@ def put_sidecar(ctx, key, channel: str, data, file: Path | None) -> None:
 
 
 def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | None = None,
-                     file: Path | None = None, sidecar: dict | None = None) -> None:
+                     file: Path | None = None, sidecar: dict | None = None, *, walker: bool = False,
+                     walker_words: dict | None = None) -> bool:
     """Record the video id in the channel's row (which must exist). With `replace_old` (the caller checked the
     channel, and YouTube said the old video is gone), the old row is marked removed and a new row of the same key
     holds the new id, without `uploaded_at`. The file (the mirror channel's, when the run folder is here) is updated
-    after the rows commit; a missing one is written in the schema's key order."""
+    after the rows commit; a missing one is written in the schema's key order.
+
+    `walker`: MetaTube's Walker path, whose transaction names the Walker writer (the trigger refuses a post id on a row
+    of Walker's words otherwise). `walker_words` (a hand upload's sidecar of Walker's words; implies `walker`): in the
+    same transaction, before the id, a row with no post id (or none at all) is written from them and marked
+    `words = 'walker'`, so a refused id leaves the draft as it was; the file, when there is one, is then rewritten
+    whole from the row. Returns whether Walker's words were written (False when the row was live already)."""
     import psycopg
 
+    from metatube_helper.platforms import youtube
+
+    wrote = False
     try:
         with ctx.store.transaction() as cur:
+            if walker or walker_words is not None:
+                cur.execute(publications.WALKER_WRITER)
             dest = publications.find_destination(cur, channel)
+            if dest is None and walker_words is not None:
+                dest = publications.destination_id(cur, channel, profile=ctx.profile)
             found = None if dest is None else publications.get(cur, dest, key, lock=True)
+            if walker_words is not None and (found is None or not found[1]):
+                words_body = sidecar_json(walker_words)
+                if found is None or not youtube.same_metadata(found[0], words_body):
+                    publications.write_metadata(cur, dest, key, words_body, None)
+                publications.set_words(cur, dest, key, "walker")
+                found, wrote = publications.get(cur, dest, key, lock=True), True
             if found is None:
                 raise StoreError(f"no sidecar for this video on channel {channel}; "
                                  f"write-sidecar --channel {channel} first")
@@ -342,13 +362,14 @@ def set_row_video_id(ctx, key, channel: str, video_id: str, replace_old: str | N
     except psycopg.Error as e:
         raise plain_error(e, ctx.profile) from None
     if file is None:
-        return
-    if not file.is_file():
+        return wrote
+    if not file.is_file() or wrote:
         write_sidecar(file, file_order(body))
     elif replace_old and file_video_id(file) == replace_old:
         replace_video_id(file, video_id, expected_old=replace_old)
     else:
         set_video_id(file, video_id)
+    return wrote
 
 
 def save_manifest_store(ctx, src: WalkerSource, m: Manifest, channel: str) -> None:
