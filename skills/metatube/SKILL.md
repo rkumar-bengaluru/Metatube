@@ -166,8 +166,8 @@ Each run is one of three sources, told apart by the helper, with no setting:
 and each Short:
 
 - `words_from`: `walker` (Walker's words: don't draft), `metatube` (MetaTube's drafts, as before; also every video
-  that went live on MetaTube's words) or `unknown` (Walker could not be asked, or refused: never draft it; show
-  `walker.note` and fix that first).
+  that went live on MetaTube's words) or `unknown` (Walker could not be asked, or refused, or has no words for this
+  Short: never draft it; show `walker.note` or `walker.refusal` and fix that first).
 - `walker_words_available`: Walker has words for it now.
 - `walker_sent`: `false` when Walker's words are not yet on YouTube, or changed since they were sent (the next
   `update` sends them); `true` when YouTube has them; `null` when unknown.
@@ -178,7 +178,8 @@ Refusals say what to do. Show each to the user as it comes, with the fix it name
 `walker fetch --run <run>`, fix `publish.yaml` in Walker, or `walker store status`. Common ones (prefix
 `Walker's words for <episode> <lang> run <run>: `): `pass --source SOURCE (the Walker source folder)`, `the words
 (publish/<lang>) are not approved`, `this run is not the approved final (final/<lang>)`, `the cut <rel> does not
-match Walker's record`, `Walker could not read the shared store`, `Walker's words cannot be read (<words>)`, `this
+match Walker's record`, `Walker could not read the shared store`, `Walker's words cannot be read (<words>)` (with
+`unsaved`: Walker has words not yet saved to the store: run `walker save` on the machine that wrote them), `this
 video is published with Walker's words; Walker gave none (<why>)`, `MetaTube's lint: ...: fix publish.yaml in
 Walker`. `write-sidecar` on a Walker-words video says `this video publishes Walker's words; change them in Walker's
 publish.yaml`.

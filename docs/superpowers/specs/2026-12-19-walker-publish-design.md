@@ -75,8 +75,9 @@ Anti-goals (a failure even if it works):
 
 - `shutil.which("walker")`. Not found: source 3, and every payload that would have used it says
   `"walker": {"usable": false, "note": "walker is not on the PATH"}`.
-- `walker --version` prints `walker, version X.Y.Z`. Below 2.7.0, or unreadable: not usable, with the version in
-  the note. Asked once per helper process, 30 s timeout. An answer to `publish --json` without the keys `words`,
+- `walker --version` prints `walker, version X.Y.Z`, perhaps with a suffix (`2.7.1rc1`, `2.7.0+g1a2b`,
+  `2.8.0.dev3`): X.Y.Z is compared, and a pre-release of exactly 2.7.0 (`2.7.0rc1`) counts as below it. Below 2.7.0,
+  or unreadable: not usable, with the version in the note. Asked once per helper process, 30 s timeout. An answer to `publish --json` without the keys `words`,
   `store` and `problems_by` is treated as an older Walker (a 2.7.0 build from before they were added).
 - Not usable means source 3, except in store mode for a run whose `publish` run document is in the store
   (`walker_read.has_publish_doc`): refuse, "this run has Walker's publishing record: install Walker >= 2.7.0 on this
@@ -97,10 +98,11 @@ all four from the path it is given:
   machine (Walker requires it): publishing from a machine means having the walker source checked out there.
 - `REPO`: Walker reads only its folder name (the subject: `~/.walker/<name>/`); Walker documents this as part of
   the contract. MetaTube passes the real repo when `SOURCE` is inside it (`<repo>/.walker/...`) and its name is the
-  key's subject (compared case-insensitively on Windows). Otherwise (a series kept under Walker's `examples/`) it
+  key's subject exactly (in the same case, on Windows too: Walker would read another case as another subject).
+  Otherwise (a series kept under Walker's `examples/`) it
   passes a stand-in: an empty folder `<METATUBE_CACHE>/walker-repo/<subject>/`. This
   removes, for this flow, the Windows trouble where store-mode commands could find the repo name only from a path
-  inside the repo (memory: "match needs the repo path").
+  inside the repo (a known Windows fact: `match` needs the repo's path).
 
 Without `--source`, in store mode, with a usable `walker`: refuse, "pass --source SOURCE (the Walker source folder):
 MetaTube asks Walker for this run's words". The skill always passes it already; refusing is safer than guessing
@@ -259,13 +261,18 @@ The same migration adds a `BEFORE UPDATE` trigger, `publication_walker_words`: o
 (before or after the update), a change to `title`, `description` or `tags` is refused (`metatube: post <post_id>
 publishes Walker's words; change them in Walker`) unless the transaction ran `SELECT
 set_config('metatube.words_writer', 'walker', true)`. Only the Walker path sets it. This stops MetaTube 2.0.0 on
-another machine, and 2.1.0's own `write-sidecar`, from overwriting Walker's words in the row.
+another machine, and 2.1.0's own `write-sidecar`, from overwriting Walker's words in the row. Setting the post id of
+such a row needs the same setting (`metatube: a draft of Walker's words takes video <id> only from MetaTube 2.1.0 or
+later, which uploads Walker's cut`): a 2.0.0 machine must not upload a leftover draft of Walker's words, which would
+send the plain cut. A replacement (`status = 'removed'`, then an insert) changes no post id.
 
 ## 9. Other commands
 
 - **`set-video-id SIDECAR REF --source SOURCE`** (a video uploaded by hand in Studio). When Walker has words for the
   item and the key has no row, or only a draft row, the row is written from Walker's words with `words = 'walker'`
-  before the id is recorded. Approval is not checked: recording an id sends nothing (a payload warning says it is
+  in the same transaction as the id (a refused id leaves the draft as it was). When Walker has words for the run but
+  none for the item (a Short it reports a problem for), refused with Walker's reason, never recorded on MetaTube's
+  draft; `walker-status` shows such an item `words_from: unknown`, with `walker.refusal`. Approval is not checked: recording an id sends nothing (a payload warning says it is
   not approved yet). No `uploaded_at` and no `applied` revision, so `walker-status` shows the item as
   `walker_sent: false` ("Walker's words not yet sent") and the next `update` sends all three fields. A row that is
   already live is unchanged (adoption is section 8).
@@ -315,7 +322,7 @@ another machine, and 2.1.0's own `write-sidecar`, from overwriting Walker's word
 - Unit (no Docker), with a fake `walker` first on the PATH (a Python script with a `walker.cmd` shim on Windows and
   an extensionless `walker` only on POSIX, printing a fixed version and JSON, recording its argv): not on the PATH;
   old version; unreadable version; an answer without the three new keys counts as older; the argv (REPO real or
-  stand-in, case-insensitive on Windows, `--walker`, `--lang`, `--run`, `--json`); timeout kills the tree; exit 1
+  stand-in, the name compared exactly on Windows too, `--walker`, `--lang`, `--run`, `--json`); timeout kills the tree; exit 1
   (Abort), exit 2 with stderr, an unknown `--run`; not JSON; wrong `run`; type errors; unknown keys ignored; section
   4.4's table; the refusal table, row by row; `problems_by` scoping and the `Short N` fallback; sidecar building
   (defaults, draft row, flags, language codes); "unchanged" from the diff, else all three fields.

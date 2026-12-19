@@ -202,11 +202,13 @@ tags}`, `shorts[{number, rel, title, description, tags}]`, `playlist{title, desc
 shorts}` (`approved.shorts` is `final`'s first name), `problems`, `warnings`, `words`, `store{configured, read}` and
 `problems_by{run, video, playlist, shorts{"<N>"}}`. Unknown keys are ignored; a known key of the wrong type refuses.
 
-| `words` | Path |
-|---|---|
-| `ok` | Walker's words (store mode) |
-| `none` | MetaTube's own path, as before (also an older episode of a gated series) |
-| `unreadable`, `store_unread`, `unsaved` | refused: `Walker's words cannot be read (<words>): <problems>` |
+| `words` | Meaning | Path |
+|---|---|---|
+| `ok` | Walker has words for the run (its `publish.yaml`) | Walker's words (store mode) |
+| `none` | Walker has no words for the run (no `publish.yaml`: an older episode) | MetaTube's own path, as before (also an older episode of a gated series) |
+| `unreadable` | Walker has words but cannot read them (`publish.yaml` is malformed) | refused: `Walker's words cannot be read (<words>): <problems>` |
+| `store_unread` | Walker could not read the shared store, so it cannot say whether there are words | refused, as `unreadable` |
+| `unsaved` | Walker has words not yet saved to the store: run `walker save` on the machine that wrote them | refused, as `unreadable` |
 
 Store mode also refuses unless `store.configured` and `store.read` (`Walker could not read the shared store: walker
 store status says why`). Not usable, and the run's `publish` document is in the store: refused (`this run has
@@ -267,10 +269,12 @@ and `walker` carries Walker's `problems` as `hint`.
   only from it`.
 
 **`set-video-id SIDECAR REF --source SOURCE`.** When Walker has words for the item and the key has no row, or only a
-draft, the row is written from them (`words = 'walker'`) before the id is recorded; the payload adds `words_from:
+draft, the row is written from them (`words = 'walker'`) in the same transaction as the id (a refused id leaves the
+draft as it was; the mirror file, when there is one, is rewritten from the row); the payload adds `words_from:
 "walker"` and `walker`. Approval is not checked (recording an id sends nothing): a warning `Walker's words are
-recorded, not sent; the next update refuses: <why>` says what the next `update` would refuse. A live row is left as
-it is.
+recorded, not sent; the next update refuses: <why>` says what the next `update` would refuse. When Walker has words
+for the run but none for the item (a Short it reports a problem for), refused with Walker's reason; never recorded on
+MetaTube's draft. A live row is left as it is.
 
 **`write-sidecar`** on a row marked `walker`: `this video publishes Walker's words; change them in Walker's
 publish.yaml` (the store's trigger `publication_walker_words` refuses the change).
@@ -284,8 +288,9 @@ playlist keeps its id and the videos added.
 `run` and each entry of its `shorts`:
 
 - `words_from`: `walker` (the row publishes Walker's words, or it is not live and Walker has words for it),
-  `metatube` (the row is live on MetaTube's words, or Walker has none for it) or `unknown` (Walker could not be
-  asked, or refused: never draft it).
+  `metatube` (the row is live on MetaTube's words, or Walker has none for the run) or `unknown` (Walker could not be
+  asked, or refused, or has words for the run but none for this item, e.g. a Short it reports a problem for; its
+  `walker` block then carries `refusal`, the reason: never draft it).
 - `walker_words_available`: Walker has words for the item now.
 - `walker_sent`: `true` when the row publishes Walker's words and they are what was last sent; `false` when not yet
   sent, or Walker's words changed since; `null` when unknown (the row is not Walker's, or Walker gave no words).
@@ -295,4 +300,6 @@ playlist keeps its id and the videos added.
 
 **Schema.** 2.1.0 needs the store's `metatube` schema at version 4 (`publication.words` and its trigger; compat stays
 2): run `metatube-helper store migrate` once per store. MetaTube 2.0.0 keeps working on a version 4 store, but update
-every computer to 2.1.0 before the first publish with Walker's words.
+every computer to 2.1.0 before the first publish with Walker's words. The trigger also refuses a post id on a row of
+Walker's words outside MetaTube's Walker path (`a draft of Walker's words takes video <id> only from MetaTube 2.1.0 or
+later, which uploads Walker's cut`), so a 2.0.0 machine never uploads the plain cut for it.

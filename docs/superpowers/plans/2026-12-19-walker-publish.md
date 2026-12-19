@@ -26,8 +26,8 @@ review. Walker's contract: Walker `docs/design/specs/2026-12-18-publish-metadata
 
 ## Global Constraints
 
-- **Branch:** `feat/walker-publish` in `C:/2026/rkumar/Metatube-wt/walker-publish`. Never switch branches in
-  `C:/2026/rkumar/Metatube`. Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- **Branch:** `feat/walker-publish`, in the branch's worktree. Never switch branches in the main checkout. Commit
+  messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
   Do not push without the maintainer.
 - **Tests:** in `skills/metatube/helper/`: `uv run pytest -q` (docker tests skip when Postgres on 55432 is down) and
   `uv run pytest -q -m docker`. On Windows: `$env:PYTHONSAFEPATH="1"` first. Lint: `uvx ruff@0.15.0 check src tests`
@@ -55,7 +55,7 @@ review. Walker's contract: Walker `docs/design/specs/2026-12-18-publish-metadata
   the transaction order write_metadata, set_words, record_applied.
 - The trigger: Walker's words in a row cannot be changed by `write-sidecar` or by MetaTube 2.0.0.
 - Staging: sha256 checked before ytstudio sees the file; the sidecar never written next to a cut in a subfolder.
-- Windows: the tree kill on timeout, the `walker.cmd` shim, UTF-8 decoding, the case-insensitive repo name, the
+- Windows: the tree kill on timeout, the `walker.cmd` shim, UTF-8 decoding, the repo name compared exactly, the
   `REPO` stand-in under `METATUBE_CACHE`.
 
 ---
@@ -119,7 +119,7 @@ def _run(argv: list[str], timeout: float) -> tuple[int, str, str]   # Popen; on 
 `walker_args`: `load_source(source)` must be a series whose `series_name == key.series` and with `key.episode` in
 its episodes (walker folder `source / key.episode`, which must exist), or a single walker with `key.series == ""`
 (walker folder `source`). REPO: the repo holding `source` (`.walker`'s parent) when its name equals `key.subject`
-(`os.path.normcase` on both, so case-insensitive on Windows), else `cache_dir() / "walker-repo" / key.subject`,
+(exactly, on Windows too: Walker reads only the name), else `cache_dir() / "walker-repo" / key.subject`,
 created empty. `ask` runs `[cli.path, "publish", str(repo), "--walker", str(folder), "--lang", key.lang, "--run",
 key.run_id, "--json"]`. `_run`: `Popen(argv, stdout=PIPE, stderr=PIPE, encoding="utf-8", errors="replace",
 env={**os.environ, "PYTHONIOENCODING": "utf-8"})`, `communicate(timeout=...)`; on `TimeoutExpired`:
