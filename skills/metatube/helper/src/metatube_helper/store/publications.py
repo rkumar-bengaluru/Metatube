@@ -118,6 +118,49 @@ def record_applied(cur, dest: int, key, sent: dict) -> None:
                  _jsonb(platform_meta), [c for c in youtube.MOVED if c in sent]))
 
 
+# -- Walker's words (0004) -------------------------------------------------------------------------------------------
+
+# Run inside a transaction before it writes the title, description or tags of a row whose `words` is 'walker': the
+# trigger publication_walker_words refuses them otherwise. Only MetaTube's Walker path runs it.
+WALKER_WRITER = "SELECT set_config('metatube.words_writer', 'walker', true)"
+WORDS = ("metatube", "walker")
+
+
+def words_of(cur, dest: int, key) -> str | None:
+    """Whose words the key's row publishes, 'metatube' or 'walker'; None when there is no row."""
+    cur.execute(f"SELECT words FROM metatube.publication WHERE {KEY_WHERE}", key_params(dest, key))
+    found = cur.fetchone()
+    return found[0] if found else None
+
+
+def set_words(cur, dest: int, key, words: str) -> None:
+    """Mark whose words the key's row publishes ('metatube' or 'walker'; the column's CHECK refuses any other). No
+    revision: the marker is not metadata. A StoreError when the key has no row."""
+    cur.execute(f"UPDATE metatube.publication SET words = %s WHERE {KEY_WHERE}", (words, *key_params(dest, key)))
+    if cur.rowcount == 0:
+        raise StoreError("the store has no row for this video; its words were not marked")
+
+
+def last_sent(cur, dest: int, key) -> dict | None:
+    """What YouTube was last sent for the key's row, `{"title", "description", "tags"}` (tags a list): its newest
+    `applied` revision; else, when MetaTube uploaded it (`uploaded_at` in its platform_meta), its newest `posted`
+    revision; else None (unknown: a hand upload, or only the cutover's baseline, which records the row, not YouTube)."""
+    cur.execute(f"SELECT id, platform_meta ? 'uploaded_at' FROM metatube.publication WHERE {KEY_WHERE}",
+                key_params(dest, key))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    pid, uploaded = row
+    kinds = ["applied", "posted"] if uploaded else ["applied"]
+    cur.execute("SELECT title, description, tags FROM metatube.publication_revision WHERE publication_id = %s "
+                "AND kind = ANY(%s) ORDER BY kind = 'applied' DESC, id DESC LIMIT 1", (pid, kinds))
+    found = cur.fetchone()
+    if found is None:
+        return None
+    title, description, tags = found
+    return {"title": title, "description": description, "tags": list(tags) if tags is not None else None}
+
+
 # -- by owner -------------------------------------------------------------------------------------------------------
 
 def ids_of(cur, dest: int, subject: str, series: str, episode: str,

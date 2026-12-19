@@ -109,9 +109,9 @@ def test_stepwise_equals_straight_through(pg_url, pg_url_2):
     seed_v1(pg_url)
     apply_files(pg_url, [2])
     assert _schema(pg_url) == (2, 1)
-    assert _migrate(pg_url)["applied"] == [3]
+    assert _migrate(pg_url)["applied"] == [3, 4]
     seed_v1(pg_url_2)
-    assert _migrate(pg_url_2)["applied"] == [2, 3]
+    assert _migrate(pg_url_2)["applied"] == [2, 3, 4]
     a, b = fingerprint(pg_url), fingerprint(pg_url_2)
     assert a.keys() == b.keys()
     for k in a:
@@ -127,7 +127,7 @@ def test_old_tables_gone_view_left(pg_url):
     assert _q(pg_url, "SELECT relkind FROM pg_class WHERE oid = 'metatube.yt_video'::regclass") == [("v",)]
     assert _q(pg_url, "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
                       "WHERE n.nspname = 'metatube' AND p.proname LIKE 'yt_video%%'") == [(0,)]
-    assert _schema(pg_url) == (3, 2)
+    assert _schema(pg_url) == (4, 2)
 
 
 @pytest.mark.docker
@@ -204,7 +204,7 @@ def test_write_in_flight_is_not_lost(pg_url):
         assert t.is_alive()  # the cutover waits for the write in flight
         b.commit()
     t.join(30)
-    assert "error" not in out and out["value"]["applied"] == [2, 3]
+    assert "error" not in out and out["value"]["applied"] == [2, 3, 4]
     assert _q(pg_url, "SELECT title FROM metatube.publication WHERE post_id = 'vidA1'") == [("Late title",)]
     assert _q(pg_url, "SELECT views FROM metatube.publication_daily WHERE post_id = 'vidA1' "
                       "AND day = '2026-12-03'") == [(5,)]
@@ -246,7 +246,7 @@ def test_reverse_order_locks_smoke(pg_url):
         assert not b_aborted and str(out["error"]) == "another MetaTube is writing to the store; try again"
         assert _schema(pg_url) == (1, 1) and _yt_rows(pg_url) == before
     else:  # it aborted B: the store is fully cut over, no row lost
-        assert b_aborted and _schema(pg_url) == (3, 2)
+        assert b_aborted and _schema(pg_url) == (4, 2)
         assert out["value"]["cutover"]["before"] == expected
 
 
@@ -363,7 +363,7 @@ def test_dry_run_takes_no_lock_and_changes_nothing(pg_url):
             assert _q(pg_url, "SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'relation'",
                       (pid,)) == [(0,)]
             b.rollback()
-        assert preview["would_apply"] == [2, 3]
+        assert preview["would_apply"] == [2, 3, 4]
         assert preview["cutover"]["before"] == expected and preview["cutover"]["notes"]
         assert _schema(pg_url) == (1, 1) and not _exists(pg_url, "publication")
         after = s.migrate()["cutover"]["after"]
@@ -465,7 +465,7 @@ def test_two_machines_cut_over_once(pg_url):
     for t, _ in runs:
         t.join(60)
     results = [out["value"] for _, out in runs]
-    assert sorted(r["applied"] for r in results) == [[], [2, 3]]
+    assert sorted(r["applied"] for r in results) == [[], [2, 3, 4]]
     after = next(r["cutover"]["after"] for r in results if r["applied"])
     assert after["publication"] == expected["yt_video"] and after["destination"] == expected["channel"]
     assert _q(pg_url, "SELECT count(*) FROM metatube.publication") == [(expected["yt_video"],)]
@@ -483,5 +483,5 @@ def test_store_migrate_cli_dry_run(walker_dir_with, pg_url, capsys):
     walker_dir_with(config="store: {}\n", env=f"WALKER_STORE_URL={pg_url}\nWALKER_BLOB_CONNECTION=x\n")
     code = cli.main(["store", "migrate", "--dry-run"])
     out = json.loads(capsys.readouterr().out)
-    assert code == 0 and out["would_apply"] == [2, 3] and out["cutover"]["before"] == expected
+    assert code == 0 and out["would_apply"] == [2, 3, 4] and out["cutover"]["before"] == expected
     assert out["version"] == 1 and _schema(pg_url) == (1, 1)

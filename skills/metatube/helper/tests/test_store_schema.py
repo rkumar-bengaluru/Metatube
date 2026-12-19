@@ -41,15 +41,15 @@ def _update(store, sql, params=()):
 
 
 def test_needs_counts_the_migration_files():
-    assert NEEDS == 3
+    assert NEEDS == 4
 
 
 @pytest.mark.docker
 def test_migrate_creates_schema_once(pg_url):
     s = PgStore(pg_url)
     try:
-        assert s.migrate()["applied"] == [1, 2, 3] and s.migrate() == {"applied": []}
-        assert s.schema("metatube") == (3, 2) and s.schema("walker") is None
+        assert s.migrate()["applied"] == [1, 2, 3, 4] and s.migrate() == {"applied": []}
+        assert s.schema("metatube") == (4, 2) and s.schema("walker") is None
     finally:
         s.close()
 
@@ -154,7 +154,7 @@ def test_migrate_sets_lock_timeout_for_its_transaction(pg_url, monkeypatch):
     monkeypatch.setattr(PgStore, "_apply_pending", spy)
     s = PgStore(pg_url)
     try:
-        assert s.migrate(lock_timeout="5s")["applied"] == [1, 2, 3] and seen == ["5s"]
+        assert s.migrate(lock_timeout="5s")["applied"] == [1, 2, 3, 4] and seen == ["5s"]
         assert s.open().execute("SHOW lock_timeout").fetchone()[0] in ("0", "0ms")  # LOCAL: gone after the commit
     finally:
         s.close()
@@ -209,10 +209,10 @@ def test_two_migrates_at_once_apply_each_file_once(pg_url):
         t.start()
     for t in threads:
         t.join()
-    assert sorted([results[1]["applied"], results[2]["applied"]]) == [[], [1, 2, 3]]
+    assert sorted([results[1]["applied"], results[2]["applied"]]) == [[], [1, 2, 3, 4]]
     s = PgStore(pg_url)
     try:
-        assert s.schema("metatube") == (3, 2)
+        assert s.schema("metatube") == (4, 2)
     finally:
         s.close()
 
@@ -326,7 +326,7 @@ def test_store_status_json(configured_store, capsys):
     code, out = run(capsys, "store", "status")
     db = configured_store.db_url.rsplit("/", 1)[1]
     assert code == 0
-    assert out["server"] == f"127.0.0.1:55432/{db}" and out["metatube"] == {"version": 3, "compat": 2, "usable": True}
+    assert out["server"] == f"127.0.0.1:55432/{db}" and out["metatube"] == {"version": 4, "compat": 2, "usable": True}
     assert out["walker"]["usable"] is True and out["container"]["reachable"] is True
     assert out["sas_days_left"] is None and out["channels"] == [] and out["destinations"] == []
     assert ":walker@" not in json.dumps(out) and "AccountKey" not in json.dumps(out)
@@ -363,8 +363,8 @@ def test_store_status_names_missing_container(configured_store, walker_dir_with,
 def test_store_migrate_cli(walker_dir_with, pg_url, capsys):
     walker_dir_with(config="store: {}\n", env=f"WALKER_STORE_URL={pg_url}\nWALKER_BLOB_CONNECTION=x\n")
     code, out = run(capsys, "store", "migrate")
-    assert code == 0 and out["applied"] == [1, 2, 3] and out["version"] == 3 and "cutover" in out
-    assert run(capsys, "store", "migrate") == (0, {"applied": [], "version": 3})
+    assert code == 0 and out["applied"] == [1, 2, 3, 4] and out["version"] == 4 and "cutover" in out
+    assert run(capsys, "store", "migrate") == (0, {"applied": [], "version": 4})
 
 
 @pytest.mark.docker
