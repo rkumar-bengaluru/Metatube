@@ -18,6 +18,7 @@ DEFAULTS: dict = {
 }
 
 _BOOL_KEYS = {"audit_passed", "defaults.made_for_kids"}
+_INT_KEYS = {"walker_timeout"}
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Config:
     gcp_project: str | None = None
     ytstudio_version: str = "0.5.0"
     audit_passed: bool = False
+    walker_timeout: int = 180  # seconds `walker publish --json` may take (the store's first open is slow)
     defaults: dict = field(default_factory=lambda: dict(DEFAULTS))
 
 
@@ -68,7 +70,7 @@ def _parse_bool(value: str) -> bool:
 
 
 def set_value(cfg: Config, key: str, value: str) -> Config:
-    parsed: object = _parse_bool(value) if key in _BOOL_KEYS else value
+    parsed: object = _parse_bool(value) if key in _BOOL_KEYS else int(value) if key in _INT_KEYS else value
     if key.startswith("defaults."):
         sub = key.removeprefix("defaults.")
         if sub not in DEFAULTS:
