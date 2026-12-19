@@ -177,3 +177,122 @@ above for every write to YouTube, plus three reads:
   API, not counted in the Data API's 10,000 units), but each `analytics query` also makes ytstudio call
   `channels.list` on the Data API (1 unit each), and a row with no publish time costs one `videos show` (1 unit),
   once. So about 2-3 Data API units per video, plus 1 unit per command for the profile's channel (`yt_channel.py`).
+
+## Walker's words (2.1.0)
+
+Design: `docs/superpowers/specs/2026-12-19-walker-publish-design.md`. Walker's side is its hidden command `walker
+publish --json` (Walker 2.7.0 or later). Store mode only: in file mode the commands are as in 0.6.1, and a usable
+`walker` that has words only adds the warning `Walker has words for this run; MetaTube 2.1 uses them only with the
+shared store`. File mode's `walker-status` payload is unchanged.
+
+**Which `walker`.** The first `walker` on the PATH; `walker --version` must print `walker, version X.Y.Z` with X.Y.Z
+at least 2.7.0 (asked once per helper process, 30 s). An answer without the keys `words`, `store` and `problems_by`
+counts as an older Walker. Not usable: `walker: {"usable": false, "version": null, "note": "walker is not on the
+PATH"}` (or the version, or what it said). There is no setting to pick another executable.
+
+**What MetaTube runs.** `walker publish REPO --walker EPISODE_FOLDER --lang L --run RUN --json`, no shell, UTF-8.
+`EPISODE_FOLDER` is `SOURCE/<episode>` (a series) or `SOURCE` (a single walker), `SOURCE` being the command's
+`--source`. `REPO` is the repo holding `SOURCE` when its folder name is the subject, else an empty stand-in
+`<METATUBE_CACHE>/walker-repo/<subject>/` (Walker reads only its name). One call per (episode folder, lang, run) per
+process. Timeout: `walker_timeout` in MetaTube's config (`config set walker_timeout N`, seconds, default 180); a
+timeout kills the process tree and refuses. Any non-zero exit refuses, quoting stderr's last 20 lines.
+
+**The answer.** Read: `run`, `lang` (both must be what was asked), `cut{rel, sha256}`, `video{title, description,
+tags}`, `shorts[{number, rel, title, description, tags}]`, `playlist{title, description}`, `approved{words, final,
+shorts}` (`approved.shorts` is `final`'s first name), `problems`, `warnings`, `words`, `store{configured, read}` and
+`problems_by{run, video, playlist, shorts{"<N>"}}`. Unknown keys are ignored; a known key of the wrong type refuses.
+
+| `words` | Path |
+|---|---|
+| `ok` | Walker's words (store mode) |
+| `none` | MetaTube's own path, as before (also an older episode of a gated series) |
+| `unreadable`, `store_unread`, `unsaved` | refused: `Walker's words cannot be read (<words>): <problems>` |
+
+Store mode also refuses unless `store.configured` and `store.read` (`Walker could not read the shared store: walker
+store status says why`). Not usable, and the run's `publish` document is in the store: refused (`this run has
+Walker's publishing record: install Walker >= 2.7.0 on this machine`). A usable `walker` and no `--source`: refused
+(`pass --source SOURCE (the Walker source folder): MetaTube asks Walker for this run's words`).
+
+**Refusals** exit 1 with `{"error": "Walker's words for <episode> <lang> run <run>: <why>", "walker": {usable,
+version, note, words, approved, problems, warnings}}`. One item (the episode's cut, or one Short) is refused at a
+time, never sent in part. Problems are scoped by `problems_by`: `run` blocks every item, `video` the cut,
+`shorts["N"]` Short N, `playlist` only `playlist-draft --walker`. The reasons:
+
+- `not publishable: <problem>` (one line per problem); for the playlist `the playlist's words are not ready: <problem>`.
+- `the words (publish/<lang>) are not approved: approve them in Walker Studio`.
+- `this run is not the approved final (final/<lang>): approve it in Walker Studio`; for a Short `the Shorts are
+  approved with the final (final/<lang>), which is not approved`.
+- `the cut <rel> does not match Walker's record: walker fetch --run <run>, then try again` (no cut, or its sha256
+  differs from `cut.sha256`).
+- `Walker has no words for the video` / `Walker has no words for Short N`.
+- `MetaTube's lint: <error>: fix publish.yaml in Walker` (a Short: `fix Short N's words in Walker`; `--publish-at`:
+  `fix --publish-at`); several errors: `failed MetaTube's lint:` and one line each.
+- `walker publish refused:` / `was aborted:` / `failed (exit N):` with stderr; `walker publish hit a bug; its
+  traceback is in Walker's log:`; `walker publish did not answer in N s`; `walker publish --json: its output is not
+  one JSON object`; `walker publish --json: \`<key>\` is not <type>`.
+- `--source is series X; this video is series Y`, `episode E is not one of series X's episodes (...)`, `--source
+  <path> does not exist on this machine`, `<folder> does not exist on this machine: Walker needs the walker folder
+  checked out here`.
+- `this video is published with Walker's words; Walker gave none (<why>)`: a row marked `walker` never falls back
+  to MetaTube's words.
+
+**`upload RUN_FOLDER --source SOURCE [--privacy private|unlisted|public] [--publish-at T] [--execute]`.** With
+Walker's words: the payload has `words_from: "walker"`, `cut: {rel, sha256, here}`, `sidecar` (Walker's title,
+description and tags; privacy, category and made-for-kids from the draft row, else `config show`'s defaults;
+languages from the run's language; `--privacy` and `--publish-at` override and are kept in the row's record of what
+was sent), `replaced_draft` (true when a MetaTube draft row is replaced), `walker`, `staged: true`, and, in a dry
+run, `would_download: {rel, blob_key, bytes}` when the cut is not on this machine, and `possible_duplicates`. The cut
+is always staged in a temporary folder (with the plain cut's `.jpg` or `.png` beside it; else a `no thumbnail`
+warning). `--execute` writes the row (`words = 'walker'`) before the upload. On MetaTube's path, `--privacy` and
+`--publish-at` only warn (`--privacy and --publish-at apply only to Walker's words; this upload sends the row's`)
+and `walker` carries Walker's `problems` as `hint`.
+
+**`update SIDECAR --source SOURCE [--adopt-walker-words] [--resend] [--execute]`.**
+
+- A row marked `metatube`, no flag: as 2.0.0, plus `walker` and, when Walker has words for the item,
+  `walker_words_available: true` and `hint: "update SIDECAR --source SOURCE --adopt-walker-words"`. Walker is never
+  needed here: a Walker failure only adds the warning `Walker not consulted: <why>`.
+- A row marked `walker`, or `--adopt-walker-words`: Walker's words, refused as above (without words to adopt:
+  `nothing to adopt: <why>`). The payload has `words_from: "walker"`, `adopt`, `executed`, `walker` and `warnings`.
+  Nothing differs from what was last sent: `unchanged: true` and `video_id`, no ytstudio call, exit 0. Else
+  (something differs, last sent is unknown, `--resend`, or an adoption) all three fields are sent, and the payload
+  adds ytstudio's `argv`, `returncode`, `stdout`, `stderr`, `last_sent` (or `"unknown"`), `new`, `differs` (the
+  field names) and `row` (the row's title, description and tags). `--execute` and ytstudio exit 0: one transaction
+  writes the row, marks it `walker` and records what was sent (`recorded: true`). If that transaction fails: an
+  adoption exits 1 with `recorded: false` and an `error` naming the command to run again; otherwise `recorded:
+  false` and a warning.
+- What was last sent: the newest `applied` revision, else the `posted` revision of a video MetaTube uploaded, else
+  unknown (a `cutover` revision, or a video uploaded by hand in Studio).
+- `--adopt-walker-words` in file mode: `--adopt-walker-words needs the shared store: Walker's words are published
+  only from it`.
+
+**`set-video-id SIDECAR REF --source SOURCE`.** When Walker has words for the item and the key has no row, or only a
+draft, the row is written from them (`words = 'walker'`) before the id is recorded; the payload adds `words_from:
+"walker"` and `walker`. Approval is not checked (recording an id sends nothing): a warning `Walker's words are
+recorded, not sent; the next update refuses: <why>` says what the next `update` would refuse. A live row is left as
+it is.
+
+**`write-sidecar`** on a row marked `walker`: `this video publishes Walker's words; change them in Walker's
+publish.yaml` (the store's trigger `publication_walker_words` refuses the change).
+
+**`playlist-draft SOURCE --walker [--lang L]`** (store mode; not with `--from` or `--shorts`): records the series
+playlist's title and description from Walker's `playlist`, asked of the first episode with a rendered run, and
+privacy from `defaults.privacy`. Payload: `playlist`, `written`, `words_from: "walker"`, `walker`. A created
+playlist keeps its id and the videos added.
+
+**`walker-status SOURCE`** in store mode adds a top-level `walker: {usable, version, note}` and, on each episode's
+`run` and each entry of its `shorts`:
+
+- `words_from`: `walker` (the row publishes Walker's words, or it is not live and Walker has words for it),
+  `metatube` (the row is live on MetaTube's words, or Walker has none for it) or `unknown` (Walker could not be
+  asked, or refused: never draft it).
+- `walker_words_available`: Walker has words for the item now.
+- `walker_sent`: `true` when the row publishes Walker's words and they are what was last sent; `false` when not yet
+  sent, or Walker's words changed since; `null` when unknown (the row is not Walker's, or Walker gave no words).
+- `walker`: `{cut, approved, problems, warnings, words}` (`cut` is `{rel, sha256}` for the episode, `{rel}` for a
+  Short; `problems` scoped to the item; `words` the item's title, description and tags), or `{note}` when Walker
+  could not be asked.
+
+**Schema.** 2.1.0 needs the store's `metatube` schema at version 4 (`publication.words` and its trigger; compat stays
+2): run `metatube-helper store migrate` once per store. MetaTube 2.0.0 keeps working on a version 4 store, but update
+every computer to 2.1.0 before the first publish with Walker's words.

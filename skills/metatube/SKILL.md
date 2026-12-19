@@ -48,6 +48,8 @@ Shared store (see **Shared store**): `store status`, `store migrate`, `store imp
 `store export SOURCE`, `pin SOURCE EPISODE RUN_ID [--lang L]`, `channel list`, `channel register` (the profile's channel),
 `analytics fetch SOURCE [--days N] [--lang L]` (also `analytics SOURCE`), `analytics report SOURCE [--channel C]
 [--lang L]`; `write-sidecar`, `set-video-id`, `update` and `upload` take `--source SOURCE` there.
+Walker's words (see **Walker's words**): `update SIDECAR --source SOURCE [--adopt-walker-words] [--resend]`,
+`upload FOLDER --source SOURCE [--privacy P] [--publish-at T]`, `playlist-draft SOURCE --walker [--lang L]`.
 For Walker sources: `walker-status SOURCE [--repo NAME]`, `walker-sync SOURCE`,
 `playlist-draft SOURCE [--shorts] [--from DRAFT]`, `playlist SOURCE [--shorts] [--execute] [--create-new]`,
 `playlist-adopt SOURCE PLAYLIST_ID [--shorts] [--confirm]` (`--shorts`: the series' Shorts playlist). `match` and `quota` also accept a Walker source.
@@ -140,6 +142,54 @@ sees runs Walker synced there whose folder this machine no longer has. Plain fol
   YouTube) gives Markdown with the three largest retention drops and the sentence on screen at each; it needs
   `--channel UC...` or `channel_id` in `config show`, and refuses otherwise. `scope_error` → the user runs
   `! ytstudio login` again.
+- **Updating to 2.1.0** (Walker's words): update MetaTube to 2.1.0 on every computer, then run `store migrate` once
+  from one of them (schema version 4: the `words` marker on each row). A computer on 2.0.0 keeps working on that
+  store, but it does not know which videos publish Walker's words: update every computer before the first publish
+  with Walker's words.
+
+## Walker's words (Walker 2.7.0 or later)
+
+From Walker 2.7.0, Walker writes a video's title, description, tags and chapters itself (its `publish.yaml`), and a
+person approves them in Walker Studio. For such a run MetaTube only publishes: it asks Walker
+(`walker publish --json`) at the moment it sends, uploads Walker's cut and sends Walker's words. It never drafts
+them. This is store mode only; plain folders and Walker sources without a store work as before.
+
+Each run is one of three sources, told apart by the helper, with no setting:
+
+1. **A plain folder**: as before.
+2. **Walker has words for the run**: `upload` and `update` send Walker's. You draft nothing.
+3. **Walker has none** (no `walker` 2.7.0 on the PATH, or an older episode with no `publish.yaml`): MetaTube's own
+   drafts, as before. Except: a run whose publishing record is in the store is refused on a machine without Walker
+   2.7.0 ("install Walker >= 2.7.0 on this machine"). Install it; never draft instead.
+
+`walker-status SOURCE` (store mode) adds `walker: {usable, version, note}` at the top and, on each episode's `run`
+and each Short:
+
+- `words_from`: `walker` (Walker's words: don't draft), `metatube` (MetaTube's drafts, as before; also every video
+  that went live on MetaTube's words) or `unknown` (Walker could not be asked, or refused: never draft it; show
+  `walker.note` and fix that first).
+- `walker_words_available`: Walker has words for it now.
+- `walker_sent`: `false` when Walker's words are not yet on YouTube, or changed since they were sent (the next
+  `update` sends them); `true` when YouTube has them; `null` when unknown.
+- `walker: {cut, approved, problems, warnings, words}`: Walker's cut (a hand upload in Studio should be this file),
+  its approvals, the problems that block this item, and its words.
+
+Refusals say what to do. Show each to the user as it comes, with the fix it names: approve in Walker Studio,
+`walker fetch --run <run>`, fix `publish.yaml` in Walker, or `walker store status`. Common ones (prefix
+`Walker's words for <episode> <lang> run <run>: `): `pass --source SOURCE (the Walker source folder)`, `the words
+(publish/<lang>) are not approved`, `this run is not the approved final (final/<lang>)`, `the cut <rel> does not
+match Walker's record`, `Walker could not read the shared store`, `Walker's words cannot be read (<words>)`, `this
+video is published with Walker's words; Walker gave none (<why>)`, `MetaTube's lint: ...: fix publish.yaml in
+Walker`. `write-sidecar` on a Walker-words video says `this video publishes Walker's words; change them in Walker's
+publish.yaml`.
+
+**Live videos keep MetaTube's words** until the user adopts Walker's, one video at a time. `update SIDECAR --source
+SOURCE` on such a video works as before; if Walker has words for it, the payload adds `walker_words_available:
+true` and a `hint` (the adopt command). If Walker cannot be asked, the update still runs, with a `Walker not
+consulted: ...` warning. Adopting: `update SIDECAR --source SOURCE --adopt-walker-words` (dry run) shows the live
+words (`last_sent`) beside Walker's (`new`), and `differs`. The user may first copy the live words into Walker's
+`publish.yaml` to keep them. Only on the user's yes for that video: the same with `--execute`. An adoption that
+YouTube took but the store did not record exits 1 with `recorded: false` and the command to run again.
 
 ## Guardrails (always)
 
@@ -155,6 +205,10 @@ sees runs Walker synced there whose folder this machine no longer has. Plain fol
   MetaTube adds to; a playlist on the channel with the same title goes through `playlist-adopt` or
   `--create-new`, never a silent second one. Episodes never go in the Shorts playlist, Shorts never in the
   series playlist, and the two can't share a title or an id (the helper refuses).
+- Never draft for an item whose `words_from` is `walker` or `unknown`, or that Walker refused (including "install
+  Walker"): Walker's words are changed only in Walker's `publish.yaml`.
+- Never `--adopt-walker-words` without the user's yes for that video, given after its dry run.
+- Never `--resend` without a reason the user gave (for example, someone edited the video in Studio).
 - Never apply metadata to a video whose match the user hasn't confirmed.
 - Never invent content: no source material → no draft. Chapters only from a transcript.
 - Never read, print, copy, move or commit OAuth client secrets or ytstudio token files. Only pass
@@ -262,6 +316,13 @@ First `walker-status FOLDER`. Not a Walker source → **Plain folder**; otherwis
      episode. MetaTube can't redraft or update it until a run folder holding that video's sidecar is back
      (the user restores Walker's home or re-creates the run).
    - `disagreement`: show `message` and skip the episode; publish's `walker-sync` step resolves it.
+   In store mode, also by `words_from` on the run and on each Short (see **Walker's words**):
+   - `walker`: don't draft. Show Walker's words (`walker.words`) read-only, with `walker.problems`; edits go to
+     Walker's `publish.yaml` (and its gates in Walker Studio).
+   - `unknown`: don't draft. Show `walker.note`; a note naming "install Walker" means install Walker >= 2.7.0 on
+     this machine, then re-run `walker-status`.
+   - `metatube`: the steps below, as before. A live one with `walker_words_available: true` goes in a list "can
+     adopt Walker's words" (publish offers it).
    An episode's `shorts` (any status) are its YouTube Shorts, in Walker's order: vertical cuts at
    `<run>/shorts/<stem>-short.mp4`, then `<stem>-short-2.mp4` … `-short-5.mp4`, each with its `number`, `hook`
    and `why` (from Walker's `short.yaml`). The user uploads each by hand as its own video; none goes in the
@@ -286,7 +347,11 @@ First `walker-status FOLDER`. Not a Walker source → **Plain folder**; otherwis
    on the moment that Short shows, then `Full video: https://youtu.be/<id>` when the episode has a `video_id`
    (else the repo link only), the repo link, and 2–3 hashtags. No chapters: Shorts don't show them. Tags as
    for the episode.
-5. **Playlist draft (series only).** If `walker-status` shows no `playlist`, draft one in a scratch YAML
+5. **Playlist draft (series only).** In store mode, when no playlist is recorded yet and the episodes' `words_from`
+   is `walker`, take the playlist's
+   words from Walker instead of drafting: `playlist-draft SOURCE --walker [--lang L]` records Walker's title and
+   description with `defaults.privacy` (it refuses, naming Walker's problems, when Walker has no playlist words).
+   Show the user what it recorded. Otherwise: if `walker-status` shows no `playlist`, draft one in a scratch YAML
    file with `title` (`series.title`), `description` (from the series `story.md`: what it covers, who
    it's for, the repo link) and `privacy` (`defaults.privacy` from `config show`). If a playlist is
    already recorded, show it and leave it: MetaTube never changes a created playlist's title or
@@ -408,8 +473,10 @@ say yes to the metadata updates and the playlist together, once they've seen bot
 
 In store mode (see **Shared store**): `walker-status` shows `store.channel`; confirm with the user that the
 profile's channel is the one to publish to (`--profile` picks another). Pass `--source SOURCE` to `write-sidecar`,
-`set-video-id`, `update` and `upload`. For a pruned run, use `run.store.sidecar_path` and its folder. `walker-sync`
-there only checks (no ids to copy); act on its `differences`.
+`set-video-id`, `update` and `upload`: always, since with a usable `walker` the helper refuses without it (it asks
+Walker for the run's words). For a pruned run, use `run.store.sidecar_path` and its folder. `walker-sync` there only
+checks (no ids to copy); act on its `differences`. Refusals (see **Walker's words**) are shown as they come, with the
+fix they name; go on with the other videos.
 
 1. **Episodes.** Show the `walker-status` episode table (as in generate). Episodes that aren't `ready` or
    `live` are skipped, with the reason.
@@ -420,7 +487,10 @@ there only checks (no ids to copy); act on its `differences`.
       upload from Walker's file name, e.g. `<series name>-<episode>`). Confirm each as for a plain folder,
       then `set-video-id <sidecar> <id or url> --source SOURCE`. `--source` makes it refuse an id another
       episode, or another Short (of any episode, or this episode's other Shorts), already holds. `match`
-      lists every Short too (Studio titles them `<stem> short`, `<stem> short 2`, …).
+      lists every Short too (Studio titles them `<stem> short`, `<stem> short 2`, …). For an item whose
+      `words_from` is `walker`, `set-video-id` writes the row from Walker's words (approval is not checked: recording
+      an id sends nothing; a warning says what the next `update` would refuse), and `walker-status` then shows it
+      `walker_sent: false`. A hand upload should be Walker's cut: `walker.cut.rel` names the file.
    2. `walker-sync SOURCE` copies the ids into `metatube.yaml`. `synced: false` → show `conflicts` and
       `disagreements` and stop. The sidecar wins: if the sidecar's id is the right one, the user deletes
       (or corrects) `episodes.<key>.video_id` in `metatube.yaml` by hand and you re-run `walker-sync`. If
@@ -429,9 +499,20 @@ there only checks (no ids to copy); act on its `differences`.
    3. `update <sidecar>` per live episode, and per Short (every one in `shorts`) with a sidecar and
       `video_id`, exactly as plain update steps 3–5. `walker-sync` doesn't track Shorts: their sidecars
       hold their ids.
-4. **Mode upload.** Shorts are never uploaded by MetaTube; use update mode for them. Audit warning as in plain upload step 1. For each `ready` episode with a sidecar:
-   `upload <run folder>` (dry run; never for a `live` episode), handle `possible_duplicates` as for a plain
-   folder, and on yes `upload <run folder> --execute`. Then `walker-sync SOURCE`.
+      Walker's words: `update <sidecar> --source SOURCE` on an item with `words_from: walker` sends Walker's words.
+      Its dry run shows `last_sent` (or `unknown`) beside `new` and the fields that `differ`; `unchanged: true`
+      means YouTube already has them and nothing is sent. Every `walker_sent: false` item needs this `update`. When
+      something differs, all three fields are sent. `--resend` sends them even when unchanged (only for a reason the
+      user gave). Items listed under "can adopt Walker's words": offer adoption (see **Walker's words**), one video
+      at a time, each only on the user's yes after its dry run.
+4. **Mode upload.** Shorts are never uploaded by MetaTube; use update mode for them. Audit warning as in plain upload step 1. For each `ready` episode with a sidecar, or with
+   `words_from: walker` (no sidecar needed): `upload <run folder> --source SOURCE` (dry run; never for a `live`
+   episode). With Walker's words the dry run shows `words_from: walker`, the `sidecar` built from Walker's words and
+   MetaTube's defaults (or the draft row's privacy, category and made-for-kids), Walker's `cut` (`here`: on this
+   machine, else `would_download`), and `replaced_draft: true` when it replaces a MetaTube draft. `--privacy` and
+   `--publish-at` override the privacy and schedule; the row records them with what was sent. Then handle
+   `possible_duplicates` as for a plain folder, and on yes `upload <run folder> --source SOURCE --execute`. Then
+   `walker-sync SOURCE`.
    For a source with other languages (`walker-status` shows `languages`), run steps 2–5 once per language,
    adding `--lang <lang>` to `quota`, `match`, `walker-sync` and every playlist command. A Hinglish cut's file
    name ends `-hi` (Studio's default title shows it); an older one shares English's name, so upload one language

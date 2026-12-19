@@ -272,6 +272,33 @@ Walker may rely on, are in [`docs/reference/store-schema.md`](docs/reference/sto
   at each.
 - When the store can't be reached, store-mode commands refuse; they never fall back to the files.
 
+### Walker's words (Walker 2.7.0 or later, MetaTube 2.1.0)
+
+From Walker 2.7.0, Walker writes each video's title, description, tags and chapters itself, before the render, and
+a person approves them in Walker Studio. For such a video MetaTube's job is to publish, not to draft. MetaTube still
+works on its own: Walker is one of its sources, not a requirement. Each video comes from one of three sources, told
+apart with no setting:
+
+1. **A plain folder of videos**: unchanged.
+2. **A Walker run with Walker's words** (store mode, with `walker` 2.7.0 or later on the PATH): `upload` and
+   `update` ask `walker publish --json` at the moment they send, upload Walker's cut and send Walker's words. The
+   skill drafts nothing for that run. Anything Walker says is not ready (words not approved, a cut that does not
+   match Walker's record, a store Walker could not read) is refused, with the fix.
+3. **A Walker run without Walker's words** (an older episode with no `publish.yaml`, or no Walker 2.7.0 on the
+   machine): MetaTube's own drafts, as before. One exception: a run whose publishing record Walker saved in the store
+   is refused on a machine without Walker 2.7.0 ("install Walker"), never drafted.
+
+Videos already live keep MetaTube's words until you adopt Walker's, one video at a time:
+`update SIDECAR --source SOURCE --adopt-walker-words` shows the live words beside Walker's, and sends them only on
+your yes. After that, a plain `update` sends Walker's words, and only when they changed since they were last sent.
+`walker-status` shows, per video, whose words it uses (`words_from`) and whether Walker's are on YouTube yet
+(`walker_sent`). In file mode (no `store:`) nothing changes; MetaTube only warns when Walker has words for a run.
+The details are in [`skills/metatube/references/cli-contract.md`](skills/metatube/references/cli-contract.md).
+
+**Updating to 2.1.0.** Update MetaTube to 2.1.0 on every computer, then run `metatube-helper store migrate` once per
+store (schema version 4: a marker of whose words each video publishes). A computer still on 2.0.0 keeps working on
+that store, but update every computer before the first publish with Walker's words.
+
 ## Sidecar schema
 
 One sidecar per video, same basename. This is ytstudio-cli's schema; **unknown keys are
@@ -340,6 +367,8 @@ Default: 10,000 units/day per project, resetting at midnight Pacific. Check your
   analytics with the sentence at each retention drop (0.7.0)
 - [x] Blob access by service principal, no SAS token to renew (0.7.1)
 - [x] Platform-neutral publishing; YouTube as its first adapter (2.0.0)
+- [x] Walker's words: upload and update send what Walker wrote and a person approved, through `walker publish --json`;
+  live videos adopt them one at a time (2.1.0)
 - [ ] Blank caption track for Walker videos (waiting on a live check)
 - [ ] Thumbnail suggestions
 - [ ] Chrome-driven Cloud Console setup
