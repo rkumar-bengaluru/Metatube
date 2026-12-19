@@ -5,6 +5,7 @@ Postgres on 127.0.0.1:55432, Azurite on 127.0.0.1:51000) skip when the stack is 
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -108,6 +109,21 @@ def no_youtube(monkeypatch, request):
     channel.forget()  # each test starts as a new process: no channel asked yet
     yield
     channel.forget()
+
+
+def without_walker(path: str) -> str:
+    """`path` without the folders that hold a `walker` command; every other folder (uv, git, docker) stays."""
+    return os.pathsep.join(d for d in path.split(os.pathsep) if d and shutil.which("walker", path=d) is None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_walker(monkeypatch):
+    """No test sees the machine's own `walker`: only the one `fake_walker` puts first on the PATH. `walker_publish`'s
+    caches are empty before and after every test (each test is a new process)."""
+    monkeypatch.setenv("PATH", without_walker(os.environ.get("PATH", "")))
+    walker_publish.forget()
+    yield
+    walker_publish.forget()
 
 
 @pytest.fixture
@@ -275,9 +291,7 @@ def fake_walker(tmp_path, monkeypatch):
             exe.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8", newline="\n")
             exe.chmod(0o755)
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
-        walker_publish.forget()
+        walker_publish.forget()  # a second make, or one after a command asked: a new process would look again
         return bin_dir
 
-    walker_publish.forget()
-    yield make
-    walker_publish.forget()
+    return make

@@ -587,14 +587,7 @@ def test_file_mode_warns_and_is_unchanged(tmp_path, capsys, monkeypatch, fake_wa
     d.mkdir(parents=True)
     write(d, "cube-gs-ep1.yaml", SIDECAR + "video_id: abcdefghijk\n")
     write(d, "cube-gs-ep1.mp4")
-    if words is None:
-        from metatube_helper import walker_publish
-
-        empty = tmp_path / "nothing-on-the-path"
-        empty.mkdir()
-        monkeypatch.setenv("PATH", str(empty))
-        walker_publish.forget()
-    else:
+    if words is not None:  # None: no walker, as every test starts
         fake_walker(doc=walker_doc(words=words))
     seen = []
 

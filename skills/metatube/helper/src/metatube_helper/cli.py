@@ -1205,9 +1205,10 @@ def _row_words(ctx, keys) -> dict:
 def _walker_view(a: argparse.Namespace, src: WalkerSource, st: EpisodeState, lang: str, words_by_key) -> dict:
     """walker-status' fields for an episode's chosen run and each of its Shorts (spec 9): `{"run": {...} or None,
     "shorts": {number: {...}}}`, each with `words_from` (whose words it uses or would use: a row's marker, a live
-    row's MetaTube words, else Walker's when Walker has words for it), `walker_words_available`, `walker_sent` (None
-    unless the row publishes Walker's words; false while they are not yet sent, or Walker's have changed since) and
-    `walker` (`{cut, approved, problems, warnings, words}`, the problems scoped to the item; `{note}` when Walker could
+    row's MetaTube words, `unknown` when Walker could not be asked or refused, else Walker's when Walker has words for
+    it; `metatube` only when Walker is not usable and the run has no publishing record), `walker_words_available`,
+    `walker_sent` (None unless the row publishes Walker's words and Walker gives them now; false while they are not
+    yet sent, or Walker's have changed since) and `walker` (`{cut, approved, problems, warnings, words}`, the problems scoped to the item; `{note}` when Walker could
     not be asked). Walker's answer is asked once per run (`ask` caches it)."""
     from metatube_helper import walker_publish as wp
 
@@ -1215,22 +1216,25 @@ def _walker_view(a: argparse.Namespace, src: WalkerSource, st: EpisodeState, lan
     live = {"run": st.run.video_id if st.run else None, **{s.number: s.video_id for s in st.shorts}}
     out: dict = {"run": None, "shorts": {}}
     for slot, key, item in _view_items(src, st, lang):
+        refused = False
         try:
             located, w, path = _walker_for(a, key, ctx)
             note = None if w is not None else located.note
-        except _WalkerRefusal as exc:
-            w, path, note = None, "today", str(exc)
+        except _WalkerRefusal as exc:  # Walker could not be asked, or refused: whose words is not known
+            w, path, note, refused = None, "today", str(exc), True
         text = wp.item_words(w, item) if path == "walker" else None
         words, last = words_by_key.get(key, (None, None))
         if words == "walker":
             words_from = "walker"
         elif live[slot]:
-            words_from = "metatube"  # live on MetaTube's words until adopted
+            words_from = "metatube"  # live on MetaTube's words until adopted (an update never needs Walker)
+        elif refused:
+            words_from = "unknown"  # never "metatube": the skill must not draft what Walker may own
         else:
             words_from = "walker" if text is not None else "metatube"
         sent = None
-        if words == "walker":
-            sent = last is not None and (text is None or wp.unchanged(text, last))
+        if words == "walker" and text is not None:  # unknown while Walker's current words are
+            sent = last is not None and wp.unchanged(text, last)
         if w is None:
             block = {"note": note}
         else:
@@ -1436,6 +1440,9 @@ def _playlist_draft_walker(a: argparse.Namespace, src: WalkerSource, m: Manifest
         return _walker_refused(_WalkerRefusal(pre + why, block))
     title, description = w.playlist["title"], w.playlist["description"]
     privacy = str(load_config().defaults.get("privacy") or "")
+    if not privacy:
+        return _error("set defaults.privacy (metatube-helper config set defaults.privacy public|unlisted|private): "
+                      "the playlist's privacy comes from it")
     errors = lint_playlist(title, description, privacy)
     if errors:
         return _emit({"errors": errors, "walker": block}, 1)

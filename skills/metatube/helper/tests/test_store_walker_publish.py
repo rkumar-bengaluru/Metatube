@@ -281,21 +281,14 @@ def test_upload_answer_without_new_keys_is_today(env, capsys, fake_walker):
     assert code == 0 and "words_from" not in out and out["walker"]["usable"] is False
 
 
-def test_upload_publish_doc_without_walker_refused(env, capsys, monkeypatch, tmp_path):
+def test_upload_publish_doc_without_walker_refused(env, capsys):
     store_run(env, publish_doc=True)
     row(env.db_url, "UCa", "ep1", "en", R1, sidecar={"title": "New title", "category_id": "28"})
-    empty = tmp_path / "nothing-on-the-path"
-    empty.mkdir()
-    monkeypatch.setenv("PATH", str(empty))
-    from metatube_helper import walker_publish
-
-    walker_publish.forget()
     code, out = upload(capsys, env, "--execute")
     assert code == 1
     assert out["error"] == PREFIX + ("this run has Walker's publishing record: install Walker >= 2.7.0 on this "
                                      "machine")
     assert out["walker"]["usable"] is False and env.studio.calls == []
-    walker_publish.forget()
 
 
 def test_upload_publish_doc_with_old_walker_refused(env, capsys, fake_walker):
@@ -363,21 +356,14 @@ def test_walker_row_with_words_none_refused(env, capsys, fake_walker):
     assert env.studio.calls == []
 
 
-def test_walker_row_without_walker_refused(env, capsys, monkeypatch, tmp_path):
-    from metatube_helper import walker_publish
-
+def test_walker_row_without_walker_refused(env, capsys):
     store_run(env)
     walker_draft(env)
-    empty = tmp_path / "nothing-on-the-path"
-    empty.mkdir()
-    monkeypatch.setenv("PATH", str(empty))
-    walker_publish.forget()
     code, out = upload(capsys, env, "--execute")
     assert code == 1
     assert out["error"] == PREFIX + ("this video is published with Walker's words; Walker gave none (walker is not "
                                      "on the PATH)")
     assert env.studio.calls == []
-    walker_publish.forget()
 
 
 def test_upload_walker_lint_errors_said_once(env, capsys, fake_walker):
@@ -542,20 +528,13 @@ def test_update_walker_ytstudio_fails_writes_nothing(env, capsys, fake_walker):
     assert revisions(env) == baseline and row_of(env)[1]["title"] == OLD["title"]
 
 
-def test_update_walker_row_walker_gone_refuses(env, capsys, monkeypatch, tmp_path):
-    from metatube_helper import walker_publish
-
+def test_update_walker_row_walker_gone_refuses(env, capsys):
     live(env, "walker")
-    empty = tmp_path / "nothing-on-the-path"
-    empty.mkdir()
-    monkeypatch.setenv("PATH", str(empty))
-    walker_publish.forget()
     code, out = update(capsys, env, "--execute")
     assert code == 1
     assert out["error"] == PREFIX + ("this video is published with Walker's words; Walker gave none (walker is not "
                                      "on the PATH)")
     assert env.studio.calls == []
-    walker_publish.forget()
 
 
 def test_update_walker_row_words_none_refuses(env, capsys, fake_walker):
@@ -675,7 +654,7 @@ def test_write_sidecar_on_walker_row_refused(env, capsys, fake_walker, tmp_path)
 
 
 @pytest.mark.parametrize("case", ["no_source", "walker_fails", "unreadable", "publish_doc_no_walker"])
-def test_update_metatube_row_never_needs_walker(env, capsys, fake_walker, monkeypatch, tmp_path, case):
+def test_update_metatube_row_never_needs_walker(env, capsys, fake_walker, case):
     live(env, "metatube", sidecar={"title": "New title", "category_id": "28"})
     source = True
     if case == "no_source":
@@ -686,13 +665,7 @@ def test_update_metatube_row_never_needs_walker(env, capsys, fake_walker, monkey
     elif case == "unreadable":
         fake_walker(doc=doc(words="unreadable", video=None, problems=["publish/en/publish.yaml: bad"]))
     else:
-        from metatube_helper import walker_publish
-
-        store_run(env, publish_doc=True)
-        empty = tmp_path / "nothing-on-the-path"
-        empty.mkdir()
-        monkeypatch.setenv("PATH", str(empty))
-        walker_publish.forget()
+        store_run(env, publish_doc=True)  # and no walker: the tests never see one unless fake_walker made it
     code, out = update(capsys, env, "--execute", source=source)
     assert code == 0, out
     assert env.studio.calls == [["videos", "update", "--title", "New title", "--execute", "--", VID]]
@@ -864,8 +837,33 @@ def test_status_walker_failure_is_a_note(env, capsys, fake_walker):
     code, out = status(capsys, env)
     assert code == 0, out
     r = ep1(out)["run"]
-    assert (r["words_from"], r["walker_words_available"]) == ("walker", False)
+    assert (r["words_from"], r["walker_words_available"], r["walker_sent"]) == ("walker", False, None)
     assert r["walker"]["note"].startswith(PREFIX + "walker publish refused")
+
+
+@pytest.mark.parametrize("case", ["walker_fails", "store_unread", "unreadable", "publish_doc_no_walker"])
+def test_status_unknown_is_never_metatube(env, capsys, fake_walker, case):
+    """Walker could not be asked, or refused: an item without a row is `unknown`, so the skill never drafts it."""
+    store_run(env, publish_doc=case == "publish_doc_no_walker")
+    if case == "walker_fails":
+        fake_walker(code=2, doc="", stderr="Error: the store did not answer\n")
+    elif case == "store_unread":
+        fake_walker(doc=doc(store={"configured": True, "read": False}))
+    elif case == "unreadable":
+        fake_walker(doc=doc(words="unreadable", video=None, problems=["publish/en/publish.yaml: bad"]))
+    code, out = status(capsys, env)
+    assert code == 0, out
+    r = ep1(out)["run"]
+    assert (r["words_from"], r["walker_words_available"], r["walker_sent"]) == ("unknown", False, None)
+    assert r["walker"]["note"].startswith(PREFIX)
+
+
+def test_status_live_metatube_row_stays_metatube_when_walker_fails(env, capsys, fake_walker):
+    store_run(env)
+    live(env, "metatube", sidecar={**OLD, "category_id": "28"})
+    fake_walker(code=2, doc="", stderr="Error: no such run\n")
+    r = ep1(status(capsys, env)[1])["run"]
+    assert (r["words_from"], r["walker_words_available"]) == ("metatube", False)
 
 
 def playlist_draft(capsys, env, *extra):
@@ -910,9 +908,19 @@ def test_playlist_draft_walker_without_playlist_refused(env, capsys, fake_walker
     assert code == 1 and out["error"] == PREFIX + "the playlist's words are not ready: Walker gave no playlist"
 
 
-def test_playlist_draft_walker_without_walker_refused(env, capsys, monkeypatch, tmp_path):
+def test_playlist_draft_walker_without_privacy_refused(env, capsys, fake_walker):
+    from metatube_helper.config import DEFAULTS
+
+    save_config(Config(channel_id="UCa", defaults={**DEFAULTS, "privacy": ""}))
     store_run(env)
-    no_walker(monkeypatch, tmp_path)
+    fake_walker(doc=doc())
+    code, out = playlist_draft(capsys, env)
+    assert code == 1 and out["error"].startswith("set defaults.privacy (metatube-helper config set defaults.privacy")
+    assert status(capsys, env)[1]["playlist"] is None
+
+
+def test_playlist_draft_walker_without_walker_refused(env, capsys):
+    store_run(env)
     code, out = playlist_draft(capsys, env)
     assert code == 1
     assert out["error"] == PREFIX + "the playlist's words are not ready: walker is not on the PATH"

@@ -3,13 +3,14 @@ the PATH, from conftest's `fake_walker`)."""
 
 import json
 import os
+import shutil
 import sys
 import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import walker_doc
+from conftest import walker_doc, without_walker
 
 from metatube_helper import walker_publish as wp
 from metatube_helper.store.keys import YtKey
@@ -775,3 +776,17 @@ def test_ask_exit_3_quotes_the_last_log_line(tmp_path, fake_walker):
     with pytest.raises(wp.WalkerPublishError) as e:
         _ask(tmp_path)
     assert "C:/x/walker.log" in str(e.value) and "C:/old.log" not in str(e.value)
+
+
+def test_tests_never_see_a_real_walker(tmp_path):
+    """The autouse `no_real_walker` leaves out every PATH folder holding a `walker`; nothing else is left out."""
+    real, other = tmp_path / "real-bin", tmp_path / "other-bin"
+    real.mkdir()
+    other.mkdir()
+    (real / ("walker.exe" if sys.platform == "win32" else "walker")).write_bytes(b"")
+    if sys.platform != "win32":
+        (real / "walker").chmod(0o755)
+    assert shutil.which("walker", path=str(real)) is not None  # it looks real
+    assert without_walker(os.pathsep.join([str(real), str(other)])) == str(other)
+    assert shutil.which("walker") is None  # the machine's own (if any) is hidden from this test
+    assert wp.locate().payload() == {"usable": False, "version": None, "note": "walker is not on the PATH"}
