@@ -1,5 +1,6 @@
 """Walker's runs as its `walker` schema holds them, read against Walker's `docs/reference/store-schema.md` only
-(schema version 1, compat 1): natural keys, synced rows only, `stored_file`, `short`, `run_doc` `timeline`."""
+(schema version 1, compat 1): natural keys, synced rows only, `stored_file`, `short`, `run_doc` `timeline`, and
+whether a run has a `run_doc` named `publish`."""
 
 from __future__ import annotations
 
@@ -96,3 +97,15 @@ def langs(store, subject: str, series: str) -> set[str]:
                     "JOIN walker.subject s ON s.id = o.subject_id "
                     "WHERE s.name = %s AND o.series = %s AND r.synced_at IS NOT NULL", (subject, series))
         return {r[0] for r in cur.fetchall()}
+
+
+def has_publish_doc(store, key: YtKey) -> bool:
+    """Whether the run is synced with a `publish` document (Walker 2.7.0's publishing record): such a run was made for
+    Walker's words."""
+    with store.snapshot() as cur:
+        cur.execute("SELECT EXISTS (SELECT 1 FROM walker.run_doc d JOIN walker.run r ON r.id = d.run_id "
+                    "JOIN walker.owner o ON o.id = r.owner_id JOIN walker.subject s ON s.id = o.subject_id "
+                    "WHERE s.name = %s AND o.series = %s AND o.episode = %s AND r.synced_at IS NOT NULL "
+                    "AND r.lang = %s AND r.run_id = %s AND d.name = 'publish')",
+                    (key.subject, key.series, key.episode, key.lang, key.run_id))
+        return bool(cur.fetchone()[0])

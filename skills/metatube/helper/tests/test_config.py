@@ -45,3 +45,9 @@ def test_config_never_contains_token_keys(cfg_path):
     text = cfg_path.read_text(encoding="utf-8")
     for word in ("token", "refresh_token", "client_secret"):
         assert word not in text
+
+
+def test_walker_timeout_default_and_set(cfg_path):
+    assert load_config().walker_timeout == 180
+    save_config(set_value(Config(), "walker_timeout", "300"))
+    assert load_config().walker_timeout == 300

@@ -2,17 +2,20 @@
 ytstudio, ytstudio's Python or `uv tool dir`. Fixtures for the `docker` tests (Walker's walker-store compose stack:
 Postgres on 127.0.0.1:55432, Azurite on 127.0.0.1:51000) skip when the stack is down."""
 
+import json
 import os
 import re
+import shutil
 import socket
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from metatube_helper import channel, cli, ytstudio
+from metatube_helper import channel, cli, walker_publish, ytstudio
 
 PG_PORT = 55432
 PG_ADMIN = f"postgresql://postgres:walker@127.0.0.1:{PG_PORT}/walker"
@@ -106,6 +109,21 @@ def no_youtube(monkeypatch, request):
     channel.forget()  # each test starts as a new process: no channel asked yet
     yield
     channel.forget()
+
+
+def without_walker(path: str) -> str:
+    """`path` without the folders that hold a `walker` command; every other folder (uv, git, docker) stays."""
+    return os.pathsep.join(d for d in path.split(os.pathsep) if d and shutil.which("walker", path=d) is None)
+
+
+@pytest.fixture(autouse=True)
+def no_real_walker(monkeypatch):
+    """No test sees the machine's own `walker`: only the one `fake_walker` puts first on the PATH. `walker_publish`'s
+    caches are empty before and after every test (each test is a new process)."""
+    monkeypatch.setenv("PATH", without_walker(os.environ.get("PATH", "")))
+    walker_publish.forget()
+    yield
+    walker_publish.forget()
 
 
 @pytest.fixture
@@ -203,3 +221,77 @@ def configured_store(walker_dir_with, pg_url, blob_conn):
         store.close()
     migrate_walker(pg_url)
     return SimpleNamespace(db_url=pg_url, blob_connection=conn, container=container, home=home)
+
+
+# The fake `walker`: its answers come from `walker.json` beside it.
+_FAKE_WALKER = """import json, sys, time
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+cfg = json.loads((here / "walker.json").read_text(encoding="utf-8"))
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("walker, version " + cfg["version"])
+    sys.exit(0)
+with open(here / "calls.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\\n")
+time.sleep(cfg["sleep"])
+if cfg["stderr"]:
+    sys.stderr.write(cfg["stderr"])
+sys.stdout.reconfigure(encoding="utf-8")
+doc = cfg["doc"]
+print(doc if isinstance(doc, str) else json.dumps(doc, ensure_ascii=False))
+sys.exit(cfg["code"])
+"""
+
+
+def walker_doc(**over) -> dict:
+    """A valid `walker publish --json` answer (Walker 2.7.0's key order); `over` replaces top-level keys."""
+    doc = {
+        "run": "20261218-101500",
+        "lang": "en",
+        "cut": {"rel": "video/aevis-cinematic.mp4", "sha256": "a" * 64},
+        "video": {"title": "AEVIS in five minutes", "description": "What AEVIS does.", "tags": ["aevis", "demo"]},
+        "words": "ok",
+        "shorts": [
+            {"number": 1, "rel": "video/shorts/aevis-short.mp4", "title": "Short one", "description": "One.",
+             "tags": ["aevis"]},
+            {"number": 2, "rel": "video/shorts/aevis-short-2.mp4", "title": "Short two", "description": "Two.",
+             "tags": ["aevis"]},
+        ],
+        "playlist": {"title": "AEVIS in practice", "description": "The series."},
+        "approved": {"words": True, "final": True, "shorts": True},
+        "store": {"configured": True, "read": True},
+        "problems": [],
+        "problems_by": {"run": [], "video": [], "playlist": [], "shorts": {"1": [], "2": []}},
+        "warnings": [],
+    }
+    doc.update(over)
+    return doc
+
+
+@pytest.fixture
+def fake_walker(tmp_path, monkeypatch):
+    """`make(version, doc, code, stderr, sleep)` writes a fake `walker` into `<tmp>/bin` (first on the PATH): it
+    prints its version for `--version`, else appends its argv to `bin/calls.jsonl`, sleeps, writes `stderr`, prints
+    `doc` as JSON (a str as it is) and exits `code`. Returns the bin folder. `locate`'s and `ask`'s caches start empty."""
+    bin_dir = tmp_path / "bin"
+
+    def make(version="2.7.0", doc=None, code=0, stderr="", sleep=0.0) -> Path:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {"version": version, "doc": walker_doc() if doc is None else doc, "code": code, "stderr": stderr,
+               "sleep": float(sleep)}
+        (bin_dir / "walker.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        body = _FAKE_WALKER
+        (bin_dir / "walker.py").write_text(body, encoding="utf-8", newline="\n")
+        if sys.platform == "win32":
+            (bin_dir / "walker.cmd").write_text(f'@"{sys.executable}" "%~dp0walker.py" %*\r\n', encoding="utf-8")
+        else:
+            exe = bin_dir / "walker"
+            exe.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8", newline="\n")
+            exe.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        walker_publish.forget()  # a second make, or one after a command asked: a new process would look again
+        return bin_dir
+
+    return make

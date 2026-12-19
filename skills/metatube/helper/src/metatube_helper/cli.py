@@ -29,6 +29,7 @@ from metatube_helper.playlists import (
     shorts_text,
 )
 from metatube_helper.schema import lint
+from metatube_helper.store.rows import WalkerWordsError
 from metatube_helper.store.settings import StoreError, auth_label, load_settings, sas_days_left, server_label, walker_dir
 from metatube_helper.sidecars import (
     LiveSidecarError,
@@ -245,13 +246,69 @@ def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
                 return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": ctx.channel,
                               "warnings": _mirror_warnings(a), **_export_after(ctx, _source_arg(a))})
         channel = live_channel(profile).channel_id  # a new id goes to the row of the channel it was uploaded to
-        set_row_video_id(ctx, key, channel, video_id, file=_mirror_file(a, sidecar, channel))
+        walker = _hand_upload_row(a, key, ctx, channel)
+        if isinstance(walker, int):
+            return walker
+        words, pre = walker.pop("_walker_words", None), walker.pop("_prefix", "")
+        try:
+            wrote = set_row_video_id(ctx, key, channel, video_id, file=_mirror_file(a, sidecar, channel),
+                                     walker_words=words)
+        except StoreError as exc:
+            if words is None:
+                raise
+            return _walker_refused(_WalkerRefusal(pre + str(exc), walker["walker"]))
+        if words is not None and not wrote:
+            walker = {}  # it went live meanwhile, its ids agreeing: the row is left as it was
     except ChannelMismatch as exc:
         return _error(str(exc))
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
         return _error(str(exc))
-    return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel, "warnings": _mirror_warnings(a),
+    warnings = _mirror_warnings(a) + walker.pop("_warnings", [])
+    return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel, **walker, "warnings": warnings,
                   **_export_after(ctx, _source_arg(a))})
+
+
+def _hand_upload_row(a: argparse.Namespace, key, ctx, channel: str) -> dict | int:
+    """Before set-video-id records a hand upload's id (spec 9): when the key has no row or only a draft, and Walker
+    has words for the item, the row is written from them (`words = 'walker'`). When Walker has the run's words but
+    none for the item (a Short it reports a problem for), refused: never recorded on MetaTube's draft. Approval is not
+    checked (recording an id sends nothing): a warning says what the next update would refuse. A live row is left as
+    it is. Returns the
+    payload's additions (`_warnings` for its warnings), or an exit code when refused."""
+    from metatube_helper import walker_publish as wp
+    from metatube_helper.store import source
+
+    got = source.get_sidecar(ctx, key, channel)
+    if got is not None and got[1]:
+        return {}
+    try:
+        located, w, path = _walker_for(a, key, ctx)
+    except _WalkerRefusal as exc:
+        return _walker_refused(exc)
+    item, pre, block = _item(key), _walker_prefix(key), _walker_block(located, w)
+    words = wp.item_words(w, item) if path == "walker" else None
+    if words is None and path == "walker":  # Walker owns the run's words and has none for this item: never MetaTube's
+        why = wp.refusal(w, item, store_mode=True) or f"Walker has no words for {item}"
+        return _walker_refused(_WalkerRefusal(pre + why, block))
+    if words is None:
+        if got is not None and source.row_words(ctx, key, channel) == "walker":
+            why = _walker_none(located, w, path, item)
+            return _walker_refused(_WalkerRefusal(pre + f"this video is published with Walker's words; Walker gave "
+                                                  f"none ({why})", block))
+        return {"walker": block}
+    sidecar = wp.build_sidecar(words, lang=key.lang, row=got[0] if got else None, defaults=load_config().defaults)
+    checked = lint(sidecar)
+    if not checked.ok:
+        fixes = [f"{e}: {_fix_in_walker(item)}" for e in checked.errors]
+        return _walker_refused(_WalkerRefusal(pre + (f"MetaTube's lint: {fixes[0]}" if len(fixes) == 1 else
+                                                     "failed MetaTube's lint:\n" + "\n".join(fixes)), block))
+    warnings = list(checked.warnings)
+    why = wp.refusal(w, item, store_mode=True)
+    if why:
+        warnings.append(f"Walker's words are recorded, not sent; the next update refuses: {why}")
+    # written by set_row_video_id with the id, in one transaction: a refused id leaves the draft as it was
+    return {"words_from": "walker", "walker": block, "_warnings": warnings, "_walker_words": sidecar,
+            "_prefix": pre}
 
 
 def cmd_set_video_id(a: argparse.Namespace) -> int:
@@ -310,6 +367,8 @@ def _write_sidecar_store(a: argparse.Namespace, target: Path, key, ctx) -> int:
                                    f"{'has ' + got[1] if got and got[1] else 'has none'}; nothing was written")
         ensure_registered(ctx.store, channel, _profile())
         put_sidecar(ctx, key, channel, data, file)
+    except WalkerWordsError:  # the trigger publication_walker_words
+        return _error("this video publishes Walker's words; change them in Walker's publish.yaml")
     except (StoreError, ValueError, LiveSidecarError, RuntimeError) as exc:
         return _error(str(exc))
     return _emit({"sidecar": str(target), "written": True,
@@ -349,9 +408,13 @@ def _lang_warnings(target: Path, data: dict) -> list[str]:
             for k in ("default_language", "default_audio_language") if data.get(k) != want]
 
 
-def _channel_row(ctx, key, profile: str):
+def _no_row(channel: str) -> str:
+    return f"no sidecar for this video on channel {channel}; write-sidecar --channel {channel} first"
+
+
+def _channel_row(ctx, key, profile: str, *, missing_ok: bool = False):
     """(channel, sidecar, video_id) of the row of the profile's live channel. ChannelMismatch when only other
-    channels have rows for this video; StoreError when none has."""
+    channels have rows for this video; when none has, StoreError, or with `missing_ok` (channel, None, None)."""
     from metatube_helper.channel import ChannelMismatch
     from metatube_helper.store.source import channels_with_row, get_sidecar
 
@@ -361,13 +424,34 @@ def _channel_row(ctx, key, profile: str):
         others = channels_with_row(ctx, key)
         if others:
             raise ChannelMismatch(others[0], ctx.titles.get(others[0], others[0]), live, profile)
-        raise StoreError(f"no sidecar for this video on channel {live.channel_id}; "
-                         f"write-sidecar --channel {live.channel_id} first")
+        if missing_ok:
+            return live.channel_id, None, None
+        raise StoreError(_no_row(live.channel_id))
     return live.channel_id, got[0], got[1]
 
 
+def _item(key) -> str | int:
+    """The item of Walker's answer a key names: "video" (the episode's cut) or a Short's number."""
+    return "video" if key.short_number is None else key.short_number
+
+
+def _walker_none(located, w, path: str, item) -> str:
+    """Why Walker gave no words for `item`: not usable, its answer took today's path, or it has none for the item."""
+    from metatube_helper import walker_publish as wp
+
+    if w is None:
+        return located.note or "walker is not usable"
+    if path != "walker":
+        return "; ".join(w.problems) or f"words: {w.words}"
+    return wp.refusal(w, item, store_mode=True) or f"Walker has no words for {item}"
+
+
 def _update_store(a: argparse.Namespace, key, ctx) -> int:
+    """Update a live video through the store (spec 7): a row with Walker's words takes Walker's (`_update_walker`),
+    never MetaTube's; a row with MetaTube's words keeps today's path unless `--adopt-walker-words`."""
+    from metatube_helper import walker_publish as wp
     from metatube_helper.channel import ChannelMismatch
+    from metatube_helper.store import source
 
     try:
         channel, data, video_id = _channel_row(ctx, key, _profile())
@@ -376,20 +460,119 @@ def _update_store(a: argparse.Namespace, key, ctx) -> int:
     if not video_id:
         return _error("no video_id; run match first")
     try:
+        words = source.row_words(ctx, key, channel)
+    except StoreError as exc:
+        return _error(str(exc))
+    needs_walker = words == "walker" or a.adopt_walker_words
+    try:
+        located, w, path = _walker_for(a, key, ctx)
+    except _WalkerRefusal as exc:
+        if needs_walker:
+            return _walker_refused(exc)
+        located, w, path, consulted = None, None, "today", f"Walker not consulted: {exc}"
+    else:
+        consulted = None
+    item = _item(key)
+    has_words = path == "walker" and wp.item_words(w, item) is not None
+    if needs_walker:
+        if not has_words:
+            why = _walker_none(located, w, path, item)
+            what = ("this video is published with Walker's words; Walker gave none (" + why + ")"
+                    if words == "walker" else "nothing to adopt: " + why)
+            return _walker_refused(_WalkerRefusal(_walker_prefix(key) + what, _walker_block(located, w)))
+        return _update_walker(a, key, ctx, channel, data, video_id, w, adopt=words != "walker", located=located)
+    try:
         args = update_argv(video_id, data, execute=a.execute)
     except ValueError as exc:
         return _error(str(exc))
     r = run_ytstudio(args, _profile())
     payload = {"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
-               "studio_url": f"https://studio.youtube.com/video/{video_id}/edit", "channel": channel}
+               "studio_url": f"https://studio.youtube.com/video/{video_id}/edit", "channel": channel,
+               "warnings": [consulted] if consulted else []}
+    if located is not None:
+        payload["walker"] = _walker_block(located, w)
+    if has_words:
+        payload.update(walker_words_available=True,
+                       hint=f"update {a.sidecar} --source {a.source} --adopt-walker-words")
     if a.execute and r.returncode == 0:  # YouTube has the change: its `applied` revision
-        from metatube_helper.store.source import record_applied
-
         try:
-            record_applied(ctx, key, channel, update_fields(data))
+            source.record_applied(ctx, key, channel, update_fields(data))
         except StoreError as exc:
-            payload["warnings"] = [f"YouTube has the update; recording it in the store failed: {exc}"]
+            payload["warnings"].append(f"YouTube has the update; recording it in the store failed: {exc}")
     return _emit(payload, r.returncode)
+
+
+THREE = ("title", "description", "tags")
+
+
+def _update_walker(a: argparse.Namespace, key, ctx, channel: str, row: dict, video_id: str, w, *, adopt: bool,
+                   located) -> int:
+    """Send Walker's words for a live video (spec 7.3-7.7, 8): refused as section 5 says; nothing sent when they are
+    what was last sent (unless `--resend` or adopting); else all three fields. `--execute`, YouTube took them: one
+    transaction writes the row, marks it Walker's and records what was sent. ytstudio failed: nothing is written."""
+    from metatube_helper import walker_publish as wp
+    from metatube_helper.store import publications, source
+
+    pre, block = _walker_prefix(key), _walker_block(located, w)
+
+    def refuse(why: str) -> int:
+        return _walker_refused(_WalkerRefusal(pre + why, block))
+
+    item = _item(key)
+    fix = _fix_in_walker(item)
+    why = wp.refusal(w, item, store_mode=True)
+    if why:
+        return refuse(why)
+    words = wp.item_words(w, item)
+    checked = lint(wp.build_sidecar(words, lang=key.lang, row=row, defaults=load_config().defaults))
+    if not checked.ok:
+        fixes = [f"{e}: {fix}" for e in checked.errors]
+        return refuse(f"MetaTube's lint: {fixes[0]}" if len(fixes) == 1 else
+                      "failed MetaTube's lint:\n" + "\n".join(fixes))
+    new = {k: words[k] for k in THREE}
+    try:
+        sent = update_fields(new)
+        args = update_argv(video_id, new, execute=a.execute)
+    except ValueError as exc:
+        return refuse(f"{exc}: {fix}")
+    missing = [k for k in THREE if k not in sent]
+    if missing:  # never part of an item: YouTube must end up holding exactly Walker's words
+        return refuse(f"Walker's words have no {' and no '.join(missing)}; MetaTube sends all three: {fix}")
+    try:
+        with ctx.store.snapshot() as cur:
+            dest = publications.find_destination(cur, channel)
+            last = None if dest is None else publications.last_sent(cur, dest, key)
+    except StoreError as exc:
+        return refuse(str(exc))
+    base = {"channel": channel, "studio_url": f"https://studio.youtube.com/video/{video_id}/edit",
+            "words_from": "walker", "adopt": adopt, "executed": a.execute, "walker": block,
+            "warnings": checked.warnings}
+    if not adopt and not a.resend and wp.unchanged(new, last):
+        return _emit({**base, "unchanged": True, "video_id": video_id})
+    differs = [k for k in THREE if last is None or last.get(k) != new[k]]
+    r = run_ytstudio(args, _profile())
+    payload = {**base, "argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
+               "last_sent": last if last is not None else "unknown", "new": new, "differs": differs,
+               "row": {k: row.get(k) for k in THREE}}
+    if a.execute and r.returncode == 0:
+        try:
+            source.apply_walker_update(ctx, key, channel, video_id, new, sent)
+            payload["recorded"] = True
+        except StoreError as exc:
+            payload["recorded"] = False
+            if adopt:  # YouTube holds Walker's words while the row says MetaTube's: never a quiet success
+                payload["error"] = (f"YouTube now has Walker's words, but the store's row still says MetaTube's "
+                                    f"({exc}); run update {a.sidecar} --source {a.source} --adopt-walker-words "
+                                    "--execute again to record it")
+                return _emit(payload, 1)
+            payload["warnings"] = [*checked.warnings, f"YouTube has the update; recording it in the store failed: "
+                                   f"{exc}"]
+    return _emit(payload, r.returncode)
+
+
+def _fix_in_walker(item) -> str:
+    """Where a refused item's words are fixed in Walker: the video's in publish.yaml, a Short's with the Short."""
+    return "fix publish.yaml in Walker" if item == "video" else f"fix Short {item}'s words in Walker"
 
 
 def cmd_update(a: argparse.Namespace) -> int:
@@ -399,6 +582,8 @@ def cmd_update(a: argparse.Namespace) -> int:
         return _error(str(exc), exc.code)
     if ctx is not None:
         return _update_store(a, key, ctx)
+    if a.adopt_walker_words:
+        return _error("--adopt-walker-words needs the shared store: Walker's words are published only from it")
     data = load_sidecar(Path(a.sidecar))
     video_id = data.get("video_id")
     if not video_id:
@@ -408,16 +593,103 @@ def cmd_update(a: argparse.Namespace) -> int:
     except ValueError as exc:
         return _error(str(exc))
     r = run_ytstudio(args, _profile())
-    return _emit({"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
-                  "studio_url": f"https://studio.youtube.com/video/{video_id}/edit"}, r.returncode)
+    payload = {"argv": r.argv, "returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
+               "studio_url": f"https://studio.youtube.com/video/{video_id}/edit"}
+    warnings = _file_mode_warnings(a, Path(a.sidecar))
+    if warnings:
+        payload["warnings"] = warnings
+    return _emit(payload, r.returncode)
+
+
+FILE_MODE_WARNING = "Walker has words for this run; MetaTube 2.1 uses them only with the shared store"
+
+
+def _file_mode_warnings(a: argparse.Namespace, path: Path, run_folder: bool = False) -> list[str]:
+    """File mode (spec 9): today's path, plus a warning when a usable `walker` has words for the Walker run `path`
+    names. Anything that goes wrong asking Walker only leaves the warning out: file mode is unchanged."""
+    from metatube_helper import walker_publish as wp
+    from metatube_helper.store.keys import key_from_path, key_from_run_folder
+
+    if not getattr(a, "source", None):
+        return []
+    key = key_from_run_folder(path) if run_folder else key_from_path(path)
+    if key is None:
+        return []
+    located = wp.locate()
+    if located.cli is None:
+        return []
+    try:
+        w = wp.ask(located.cli, source=Path(a.source), key=key, timeout=load_config().walker_timeout)
+    except (wp.WalkerPublishError, wp.OlderWalker):
+        return []
+    return [FILE_MODE_WARNING] if w.words == "ok" else []
+
+
+class _WalkerRefusal(Exception):
+    """A refusal on Walker's account: exit 1 with `{"error": ..., "walker": {...}}`."""
+
+    def __init__(self, message: str, walker: dict):
+        super().__init__(message)
+        self.walker = walker
+
+
+def _walker_prefix(key) -> str:
+    return f"Walker's words for {key.episode or key.subject} {key.lang} run {key.run_id}: "
+
+
+def _walker_block(located, w=None) -> dict:
+    """The payload's `walker`: whether it is usable and, once it answered, what it said."""
+    block = located.payload()
+    if w is not None:
+        block.update(words=w.words, approved=w.approved, problems=w.problems, warnings=w.warnings)
+    return block
+
+
+def _walker_refused(exc: _WalkerRefusal) -> int:
+    return _emit({"error": str(exc), "walker": exc.walker}, 1)
+
+
+def _walker_for(a: argparse.Namespace, key, ctx):
+    """(Located, Words or None, path) for a store-mode run (spec 4): Words None when `walker` is not usable (path
+    "today"), else Walker's answer and the path `choose_path` chose ("walker" or "today"). Raises _WalkerRefusal: a run with Walker's `publish`
+    document and no usable `walker`, no --source, Walker failed, or its answer refuses (spec 4.4)."""
+    from metatube_helper import walker_publish as wp
+    from metatube_helper.store import walker_read
+
+    pre = _walker_prefix(key)
+    located = wp.locate()
+    w = None
+    if located.cli is not None:
+        if not getattr(a, "source", None):
+            raise _WalkerRefusal(pre + "pass --source SOURCE (the Walker source folder): MetaTube asks Walker for "
+                                 "this run's words", located.payload())
+        try:
+            w = wp.ask(located.cli, source=Path(a.source), key=key, timeout=load_config().walker_timeout)
+        except wp.OlderWalker as exc:
+            located = wp.Located(None, f"{exc}; MetaTube needs walker >= 2.7.0")
+        except wp.WalkerPublishError as exc:
+            raise _WalkerRefusal(pre + str(exc), located.payload()) from None
+    if w is None:
+        try:
+            recorded = walker_read.has_publish_doc(ctx.store, key)
+        except StoreError as exc:
+            raise _WalkerRefusal(pre + str(exc), located.payload()) from None
+        if recorded:
+            raise _WalkerRefusal(pre + "this run has Walker's publishing record: install Walker >= 2.7.0 on this "
+                                 "machine", located.payload())
+        return located, None, "today"
+    try:
+        path = wp.choose_path(w, store_mode=True)
+    except wp.WalkerPublishError as exc:
+        raise _WalkerRefusal(pre + str(exc), _walker_block(located, w)) from None
+    return located, w, path
 
 
 def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
     """Upload one run's cut through the store: the row of the profile's live channel is the sidecar. In place when the
     run is here and its file mirrors that channel; else staged in a temporary folder. A new id is read back whatever
-    ytstudio's exit code, and kept in the cache when the store cannot take it."""
-    import tempfile
-    from contextlib import ExitStack
+    ytstudio's exit code, and kept in the cache when the store cannot take it. A run Walker has words for takes
+    Walker's cut and words (`_upload_walker`)."""
     from types import SimpleNamespace
 
     from metatube_helper.channel import ChannelMismatch
@@ -426,14 +698,43 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
 
     profile = _profile()
     try:
-        channel, sidecar, vid = _channel_row(ctx, key, profile)
-        stem, stored = source.run_video_file(ctx, key, folder)
+        channel, sidecar, vid = _channel_row(ctx, key, profile, missing_ok=True)
+        try:
+            stem, stored = source.run_video_file(ctx, key, folder)
+            no_video = None
+        except StoreError as exc:
+            stem, stored, no_video = None, None, exc
     except (ChannelMismatch, StoreError, RuntimeError) as exc:
         return _error(str(exc))
-    video, target_yaml = folder / f"{stem}.mp4", folder / f"{stem}.yaml"
-    base = {"channel": channel, "video": str(video), "executed": a.execute}
     if vid:
-        return _emit({**base, "skipped_live": True, "video_id": vid, "results": []})
+        if no_video is not None:
+            return _error(str(no_video))
+        return _emit({"channel": channel, "video": str(folder / f"{stem}.mp4"), "executed": a.execute,
+                      "skipped_live": True, "video_id": vid, "results": []})
+    try:
+        located, w, path = _walker_for(a, key, ctx)
+    except _WalkerRefusal as exc:
+        return _walker_refused(exc)
+    if path != "walker" and sidecar is not None:  # a row with Walker's words never takes today's path (spec 7.2)
+        try:
+            walker_row = source.row_words(ctx, key, channel) == "walker"
+        except StoreError as exc:
+            return _walker_refused(_WalkerRefusal(_walker_prefix(key) + str(exc), _walker_block(located, w)))
+        if walker_row:
+            why = _walker_none(located, w, path, "video")
+            return _walker_refused(_WalkerRefusal(_walker_prefix(key) + "this video is published with Walker's "
+                                                  f"words; Walker gave none ({why})", _walker_block(located, w)))
+    if path == "walker":
+        return _upload_walker(a, folder, key, ctx, w, channel=channel, row=sidecar, stem=stem, located=located)
+    if sidecar is None:
+        return _error(_no_row(channel))
+    if no_video is not None:
+        return _error(str(no_video))
+    walker = _walker_block(located, w)
+    if w is not None:
+        walker["hint"] = w.problems
+    video, target_yaml = folder / f"{stem}.mp4", folder / f"{stem}.yaml"
+    base = {"channel": channel, "video": str(video), "executed": a.execute, "walker": walker}
     mirror = _mirror_file(a, target_yaml, channel)
     in_place = video.is_file() and mirror is not None and target_yaml.is_file()
     if in_place:  # the file mirrors the row: as 0.6.1, ytstudio writes the new id into it; never rewritten here
@@ -446,21 +747,120 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
         if not youtube.same_metadata(source.sidecar_json(here), sidecar):
             return _error(f"{target_yaml}: the file differs from its row; run write-sidecar or walker-sync")
     warnings = ["--max does not apply in store mode: one run folder is one upload"] if a.max is not None else []
+    if a.privacy is not None or a.publish_at is not None:
+        warnings.append("--privacy and --publish-at apply only to Walker's words; this upload sends the row's")
     if not a.execute and not video.is_file() and stored is not None:  # a dry run downloads nothing
         return _emit({**base, "staged": True, "upload": None, "warnings": warnings, "results": [],
                       "would_download": {"blob_key": stored.blob_key, "bytes": stored.bytes}, "sidecar": sidecar,
                       **_possible_duplicates(SimpleNamespace(pending=[video]))})
+    return _upload_send(a, key, ctx, channel=channel, base=base, warnings=warnings, video=video,
+                        target_yaml=target_yaml, mirror=mirror,
+                        stage=None if in_place else lambda into: source.stage_upload(ctx, key, video, stored,
+                                                                                     sidecar, into))
+
+
+def _upload_walker(a: argparse.Namespace, folder: Path, key, ctx, w, *, channel: str, row: dict | None,
+                   stem: str | None, located) -> int:
+    """Upload Walker's cut with Walker's words (spec 6): refused unless `refusal` allows the video, MetaTube's lint
+    passes and the cut is the file Walker recorded; always staged (the cut may sit in a subfolder, where no sidecar
+    may be written). `--execute` writes the row (Walker's words, `words = 'walker'`) before the upload."""
+    from types import SimpleNamespace
+
+    from metatube_helper import walker_publish as wp
+    from metatube_helper.store import source
+
+    pre, block = _walker_prefix(key), _walker_block(located, w)
+
+    def refuse(why: str) -> int:
+        return _walker_refused(_WalkerRefusal(pre + why, block))
+
+    why = wp.refusal(w, "video", store_mode=True)
+    if why:
+        return refuse(why)
+    sidecar = wp.build_sidecar(wp.item_words(w, "video"), lang=key.lang, row=row, defaults=load_config().defaults,
+                               privacy=a.privacy, publish_at=a.publish_at)
+    checked = lint(sidecar)
+    if not checked.ok:
+        fixes = [f"{e}: " + ("fix --publish-at" if e.startswith("publish_at") and a.publish_at is not None
+                             else "fix publish.yaml in Walker") for e in checked.errors]
+        if len(fixes) == 1:
+            return refuse(f"MetaTube's lint: {fixes[0]}")
+        return refuse("failed MetaTube's lint:\n" + "\n".join(fixes))
+    cut = w.cut
+    mismatch = f"the cut {cut.rel} does not match Walker's record: walker fetch --run {w.run}, then try again"
+    rel = Path(cut.rel)
+    if not cut.rel.startswith("video/") or ".." in rel.parts or rel.is_absolute():
+        return refuse(mismatch)
+    local = folder / cut.rel.removeprefix("video/")
+    try:
+        stored = None if local.is_file() else source.stored_file_at(ctx, key, cut.rel)
+        replaced = row is not None and source.row_words(ctx, key, channel) == "metatube"
+    except StoreError as exc:
+        return refuse(str(exc))
+    if not local.is_file() and (stored is None or stored.sha256 != cut.sha256):
+        return refuse(mismatch)
+    base = {"channel": channel, "video": str(local), "executed": a.execute, "words_from": "walker",
+            "cut": {"rel": cut.rel, "sha256": cut.sha256, "here": local.is_file()}, "sidecar": sidecar,
+            "replaced_draft": replaced, "walker": block}
+    warnings = ["--max does not apply in store mode: one run folder is one upload"] if a.max is not None else []
+    warnings += checked.warnings
+    plain = folder / f"{stem}.mp4" if stem else None
+    if plain is None or not plain.parent.is_dir():
+        warnings.append("no thumbnail: the plain cut's folder is not on this machine")
+    elif not any(plain.with_suffix(x).is_file() for x in (".jpg", ".png")):
+        warnings.append(f"no thumbnail: neither {plain.stem}.jpg nor {plain.stem}.png is beside the plain cut")
+    if not a.execute and stored is not None:  # a dry run downloads nothing
+        return _emit({**base, "staged": True, "upload": None, "warnings": warnings, "results": [],
+                      "would_download": {"rel": cut.rel, "blob_key": stored.blob_key, "bytes": stored.bytes},
+                      **_possible_duplicates(SimpleNamespace(pending=[local]))})
+
+    def stage(into: Path) -> Path:
+        try:
+            return source.stage_upload(ctx, key, local, stored, sidecar, into, thumbs_from=plain, sha256=cut.sha256)
+        except source.CutMismatch:
+            raise _WalkerRefusal(pre + mismatch, block) from None
+
+    def write_row() -> str | None:
+        try:
+            return source.put_walker_row(ctx, key, channel, sidecar)
+        except StoreError as exc:
+            raise _WalkerRefusal(pre + str(exc), block) from None
+
+    def recorded(back: dict) -> dict:  # what was sent, with the id and time ytstudio wrote back
+        return {**sidecar, **{k: back[k] for k in ("video_id", "uploaded_at") if k in back}}
+
+    return _upload_send(a, key, ctx, channel=channel, base=base, warnings=warnings, video=local,
+                        target_yaml=folder / f"{stem or local.stem}.yaml", mirror=None, stage=stage,
+                        under_lock=write_row, recorded=recorded, walker=True)
+
+
+def _upload_send(a: argparse.Namespace, key, ctx, *, channel: str, base: dict, warnings: list[str], video: Path,
+                 target_yaml: Path, mirror: Path | None, stage, under_lock=None, recorded=None,
+                 walker: bool = False) -> int:
+    """The upload itself: stage (`stage(into)`, or in place when `stage` is None), then, with --execute, take the
+    lock, write the row (`under_lock`, which returns a post id when the row went live meanwhile), re-read it, upload
+    and record the new id (the sidecar `recorded(back)`, default what ytstudio wrote back; `walker`: as the Walker
+    writer, which the trigger asks of a post id on a row of Walker's words)."""
+    import tempfile
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from metatube_helper.store import source
+
+    profile = _profile()
     lock = f"metatube.upload {channel} {key.subject}/{key.series}/{key.episode}/{key.lang}/{key.run_id}"
     with ExitStack() as stack:
         try:
-            if in_place:
+            if stage is None:
                 upload = video
             else:
                 into = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="metatube-upload-")))
-                upload = source.stage_upload(ctx, key, video, stored, sidecar, into)
+                upload = stage(into)
+        except _WalkerRefusal as exc:
+            return _walker_refused(exc)
         except (StoreError, ValueError, OSError) as exc:
             return _error(str(exc))
-        payload = {**base, "staged": not in_place, "upload": str(upload), "warnings": warnings}
+        payload = {**base, "staged": stage is not None, "upload": str(upload), "warnings": warnings}
         if not a.execute:
             payload.update(_possible_duplicates(SimpleNamespace(pending=[video])))
         else:  # held from this re-read until the row is written: two uploads of one row never both run
@@ -468,7 +868,12 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
                 if not ctx.store.try_lock(lock):
                     return _emit({**payload, "skipped_live": True, "busy": True, "results": []})
                 stack.callback(ctx.store.unlock, lock)
+                live = under_lock() if under_lock is not None else None
+                if live:
+                    return _emit({**payload, "skipped_live": True, "video_id": live, "results": []})
                 now = source.get_sidecar(ctx, key, channel)
+            except _WalkerRefusal as exc:
+                return _walker_refused(exc)
             except StoreError as exc:
                 return _error(str(exc))
             if now is None:
@@ -482,12 +887,13 @@ def _upload_store(a: argparse.Namespace, folder: Path, key, ctx) -> int:
             r = run_ytstudio(["videos", "upload", os.path.abspath(upload)] + (["--execute"] if a.execute else []),
                              profile)
             if a.execute and staged_yaml.is_file():
-                back = load_sidecar(staged_yaml)
+                back = source.sidecar_json(load_sidecar(staged_yaml))
                 new_id = str(back["video_id"]) if back.get("video_id") else None
                 if new_id:
                     if not ctx.store.holds_lock(lock):  # still written: set_row_video_id refuses another's id safely
                         warnings.append("the upload lock was lost during the upload")
-                    source.set_row_video_id(ctx, key, channel, new_id, file=mirror, sidecar=source.sidecar_json(back))
+                    source.set_row_video_id(ctx, key, channel, new_id, file=mirror,
+                                            sidecar=recorded(back) if recorded is not None else back, walker=walker)
         except BaseException as exc:  # Ctrl-C included: a new id must never be lost
             kept = source.recover(staged_yaml, original)
             if kept is None:
@@ -528,6 +934,9 @@ def cmd_upload(a: argparse.Namespace) -> int:
                "audit_passed": load_config().audit_passed}
     if not a.execute:
         payload.update(_possible_duplicates(plan))
+    warnings = _file_mode_warnings(a, folder, run_folder=True)
+    if warnings:
+        payload["warnings"] = warnings
     return _emit(payload, code)
 
 
@@ -722,6 +1131,10 @@ def _walker_context(a: argparse.Namespace):
 
 
 def cmd_walker_status(a: argparse.Namespace) -> int:
+    """Read-only, and never refused on Walker's account: in store mode a run Walker failed for carries that as its
+    note; in file mode the payload is as it was."""
+    from metatube_helper import walker_publish as wp
+
     src, m, code = _walker_context(a)
     if src is None:
         return code
@@ -730,23 +1143,129 @@ def cmd_walker_status(a: argparse.Namespace) -> int:
         states = _resolve(folder, src, m)
         base = video_root(src, "_").parents[1] if src.kind == "series" else video_root(src, None)
         payload = {"kind": src.kind, "title": src.title, "repo": src.repo_name, "video_root_base": base,
-                   "episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)}
+                   "episodes": _with_walker(a, folder, src, states, "en"), "playlist": m.playlist,
+                   **_shorts_status(src, m, states)}
         others = _languages(folder, src)[1:]
         if others:  # only then: an English-only source's answer is as it was before languages
-            payload["languages"] = {lang: _lang_status(folder, src, _manifest(folder, src, lang), lang)
+            payload["languages"] = {lang: _lang_status(a, folder, src, _manifest(folder, src, lang), lang)
                                     for lang in others}
     except _SourceError as exc:
         return _error(str(exc), exc.code)
     ctx = _store_ctx(folder)
-    if ctx is not None:
+    if ctx is not None:  # file mode's payload stays as it was (spec 9): Walker's words are only for the store
         payload["store"] = {"channel": ctx.channel, "server": server_label(ctx.settings.db_url)}
+        payload["walker"] = wp.locate().payload()
     return _emit(payload)
 
 
-def _lang_status(folder: Path, src: WalkerSource, m: Manifest, lang: str) -> dict:
+def _lang_status(a: argparse.Namespace, folder: Path, src: WalkerSource, m: Manifest, lang: str) -> dict:
     """walker-status' fields for one language other than English: its episodes (each with its Shorts) and playlists."""
     states = _resolve(folder, src, m, lang)
-    return {"episodes": states, "playlist": m.playlist, **_shorts_status(src, m, states)}
+    return {"episodes": _with_walker(a, folder, src, states, lang), "playlist": m.playlist,
+            **_shorts_status(src, m, states)}
+
+
+def _with_walker(a: argparse.Namespace, folder: Path, src: WalkerSource, states: list[EpisodeState],
+                 lang: str) -> list:
+    """`states`, in store mode with each chosen run and each Short carrying `_walker_view`'s fields; file mode: as
+    they were (whose words a video uses is known only from the store's rows)."""
+    ctx = _store_ctx(folder)
+    if ctx is None:
+        return states
+    keys = [k for st in states for _, k, _ in _view_items(src, st, lang)]
+    try:
+        words_by_key = _row_words(ctx, keys)
+    except StoreError as exc:
+        raise _SourceError(STORE_REFUSAL.format(exc), 1) from None
+    out = []
+    for st in states:
+        e = to_jsonable(st)
+        view = _walker_view(a, src, st, lang, words_by_key)
+        if view["run"] is not None:
+            e["run"].update(view["run"])
+        for short in e["shorts"]:
+            short.update(view["shorts"].get(short["number"], {}))
+        out.append(e)
+    return out
+
+
+def _view_items(src: WalkerSource, st: EpisodeState, lang: str) -> list:
+    """(slot, key, item) for an episode's chosen run ("run", its key, "video") and each Short (its number twice)."""
+    from metatube_helper.store.keys import YtKey
+    from metatube_helper.store.source import owner_of
+
+    subject, series, episode = owner_of(src, st.key if src.kind == "series" else None)
+    items = []
+    if st.run is not None:
+        items.append(("run", YtKey(subject, series, episode, lang, st.run.run_id, None), "video"))
+    for s in st.shorts:
+        items.append((s.number, YtKey(subject, series, episode, lang, s.run_id, s.number), s.number))
+    return items
+
+
+def _row_words(ctx, keys) -> dict:
+    """key -> (whose words its row publishes or None, what was last sent or None), for the command's channel."""
+    from metatube_helper.store import publications
+
+    with ctx.store.snapshot() as cur:
+        dest = publications.find_destination(cur, ctx.channel)
+        if dest is None:
+            return {}
+        return {k: (publications.words_of(cur, dest, k), publications.last_sent(cur, dest, k)) for k in keys}
+
+
+def _walker_view(a: argparse.Namespace, src: WalkerSource, st: EpisodeState, lang: str, words_by_key) -> dict:
+    """walker-status' fields for an episode's chosen run and each of its Shorts (spec 9): `{"run": {...} or None,
+    "shorts": {number: {...}}}`, each with `words_from` (whose words it uses or would use: a row's marker, a live
+    row's MetaTube words, `unknown` when Walker could not be asked or refused, else Walker's when Walker has words for
+    it; `unknown` too when Walker has the run's words but none for the item, its block then carrying `refusal`;
+    `metatube` only when Walker is not usable or has no words for the run), `walker_words_available`,
+    `walker_sent` (None unless the row publishes Walker's words and Walker gives them now; false while they are not
+    yet sent, or Walker's have changed since) and `walker` (`{cut, approved, problems, warnings, words}`, the problems scoped to the item; `{note}` when Walker could
+    not be asked). Walker's answer is asked once per run (`ask` caches it)."""
+    from metatube_helper import walker_publish as wp
+
+    ctx = _store_ctx(Path(a.source))
+    live = {"run": st.run.video_id if st.run else None, **{s.number: s.video_id for s in st.shorts}}
+    out: dict = {"run": None, "shorts": {}}
+    for slot, key, item in _view_items(src, st, lang):
+        refused = False
+        try:
+            located, w, path = _walker_for(a, key, ctx)
+            note = None if w is not None else located.note
+        except _WalkerRefusal as exc:  # Walker could not be asked, or refused: whose words is not known
+            w, path, note, refused = None, "today", str(exc), True
+        text = wp.item_words(w, item) if path == "walker" else None
+        words, last = words_by_key.get(key, (None, None))
+        if words == "walker":
+            words_from = "walker"
+        elif live[slot]:
+            words_from = "metatube"  # live on MetaTube's words until adopted (an update never needs Walker)
+        elif refused or (path == "walker" and text is None):
+            words_from = "unknown"  # never "metatube": the skill must not draft what Walker may own (or owns)
+        else:
+            words_from = "walker" if text is not None else "metatube"
+        sent = None
+        if words == "walker" and text is not None:  # unknown while Walker's current words are
+            sent = last is not None and wp.unchanged(text, last)
+        if w is None:
+            block = {"note": note}
+        else:
+            if item == "video":
+                cut = {"rel": w.cut.rel, "sha256": w.cut.sha256} if w.cut else None
+            else:
+                cut = {"rel": w.shorts[item]["rel"]} if item in w.shorts else None
+            block = {"cut": cut, "approved": w.approved, "problems": wp.item_problems(w, item),
+                     "warnings": w.warnings, "words": text}
+            if path == "walker" and text is None:  # Walker owns the run's words, none for this item: say why
+                block["refusal"] = wp.refusal(w, item, store_mode=True) or f"Walker has no words for {item}"
+        view = {"words_from": words_from, "walker_words_available": text is not None, "walker_sent": sent,
+                "walker": block}
+        if slot == "run":
+            out["run"] = view
+        else:
+            out["shorts"][slot] = view
+    return out
 
 
 def _shorts_pending(m: Manifest, states: list[EpisodeState]) -> list[tuple[str, int, str]]:
@@ -868,9 +1387,13 @@ def _with_number(entry: dict, t: _Target) -> dict:
 
 
 def cmd_playlist_draft(a: argparse.Namespace) -> int:
+    if a.walker and (a.draft is not None or a.shorts):
+        return _error("--walker takes the series playlist's words from Walker: leave out --from and --shorts")
     src, m, code = _series_context(a)
     if src is None:
         return code
+    if a.walker:
+        return _playlist_draft_walker(a, src, m)
     if a.shorts and m.playlist is None:
         return _error("draft the series playlist first")
     if a.draft is None and not a.shorts:
@@ -899,6 +1422,53 @@ def cmd_playlist_draft(a: argparse.Namespace) -> int:
     except (StoreError, RuntimeError, ChannelMismatch) as exc:
         return _error(str(exc))
     return _emit({attr: getattr(m, attr), "written": True, **saved})
+
+
+def _playlist_draft_walker(a: argparse.Namespace, src: WalkerSource, m: Manifest) -> int:
+    """The series playlist's title and description from Walker's `playlist`, asked of the first episode with a chosen
+    run; privacy from `defaults.privacy`. Refused on a run or playlist problem, or when Walker gave none: never
+    MetaTube's own draft instead. A created playlist keeps its id and its added videos, as with --from."""
+    from metatube_helper import walker_publish as wp
+    from metatube_helper.store.keys import YtKey
+    from metatube_helper.store.source import owner_of
+
+    folder = Path(a.source)
+    try:
+        ctx = _store_ctx(folder)
+        if ctx is None:
+            return _error("playlist-draft --walker needs the shared store: Walker's words are published only from it")
+        first = next((s for s in _resolve(folder, src, m, a.lang) if s.run is not None), None)
+    except _SourceError as exc:
+        return _error(str(exc), exc.code)
+    if first is None:
+        return _error(f"no episode has a rendered run in {a.lang}: Walker's playlist words are asked of the first "
+                      "episode's run")
+    key = YtKey(*owner_of(src, first.key), a.lang, first.run.run_id, None)
+    try:
+        located, w, _ = _walker_for(a, key, ctx)
+    except _WalkerRefusal as exc:
+        return _walker_refused(exc)
+    pre, block = _walker_prefix(key), _walker_block(located, w)
+    why = (wp.refusal(w, "playlist", store_mode=True) if w is not None
+           else f"the playlist's words are not ready: {located.note or 'walker is not usable'}")
+    if why:
+        return _walker_refused(_WalkerRefusal(pre + why, block))
+    title, description = w.playlist["title"], w.playlist["description"]
+    privacy = str(load_config().defaults.get("privacy") or "")
+    if not privacy:
+        return _error("set defaults.privacy (metatube-helper config set defaults.privacy public|unlisted|private): "
+                      "the playlist's privacy comes from it")
+    errors = lint_playlist(title, description, privacy)
+    if errors:
+        return _emit({"errors": errors, "walker": block}, 1)
+    old = m.playlist
+    m.playlist = PlaylistRecord(title, description, privacy, id=old.id if old else None,
+                                added=list(old.added) if old else [])
+    try:
+        saved = _save_manifest(a, src, m)
+    except (StoreError, RuntimeError, ChannelMismatch) as exc:
+        return _error(str(exc))
+    return _emit({"playlist": m.playlist, "written": True, "words_from": "walker", "walker": block, **saved})
 
 
 def _run_adds(playlist_id: str, plan: list[tuple[str, str, int]], t: _Target) -> list[dict]:
@@ -1309,10 +1879,18 @@ def _parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_write_sidecar)
     s = leaf(sub, "update"); s.add_argument("sidecar"); s.add_argument("--execute", action="store_true")
     s.add_argument("--source", default=None, help="store mode: the Walker source, exported after the change")
+    s.add_argument("--adopt-walker-words", action="store_true",
+                   help="store mode: send Walker's words for this live video and publish them from now on")
+    s.add_argument("--resend", action="store_true",
+                   help="store mode, Walker's words: send all three fields even when they are what was last sent")
     s.set_defaults(fn=cmd_update)
     s = leaf(sub, "upload"); s.add_argument("folder"); s.add_argument("--execute", action="store_true")
     s.add_argument("--max", type=int, default=None)
     s.add_argument("--source", default=None, help="store mode: the Walker source, exported after the change")
+    s.add_argument("--privacy", choices=["private", "unlisted", "public"], default=None,
+                   help="store mode, Walker's words: this upload's privacy (else the draft row's, else the default)")
+    s.add_argument("--publish-at", dest="publish_at", default=None,
+                   help="store mode, Walker's words: this upload's publish_at (ISO 8601 with a timezone)")
     s.set_defaults(fn=cmd_upload)
     s = leaf(sub, "quota"); s.add_argument("folder")
     s.add_argument("--mode", choices=["update", "upload"], required=True); _lang_arg(s); s.set_defaults(fn=cmd_quota)
@@ -1325,6 +1903,8 @@ def _parser() -> argparse.ArgumentParser:
     s = leaf(sub, "walker-sync"); s.add_argument("source"); _lang_arg(s); s.set_defaults(fn=cmd_walker_sync)
     s = leaf(sub, "playlist-draft"); s.add_argument("source")
     s.add_argument("--from", dest="draft", default=None); s.add_argument("--shorts", action="store_true")
+    s.add_argument("--walker", action="store_true",
+                   help="store mode: the series playlist's title and description from Walker's publish.yaml")
     _lang_arg(s); s.set_defaults(fn=cmd_playlist_draft)
     s = leaf(sub, "playlist"); s.add_argument("source"); s.add_argument("--execute", action="store_true")
     s.add_argument("--create-new", action="store_true",

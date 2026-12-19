@@ -571,3 +571,40 @@ def test_set_video_id_source_guards_a_short_whose_file_is_gone(tmp_path, capsys,
     write_p(runs[0] / "shorts" / "cube-gs-ep1-short-2.yaml", "video_id: shortshort2\n")  # its .mp4 was removed
     code, out = run(capsys, "set-video-id", str(runs[1] / "cube-gs-ep2.yaml"), "shortshort2", "--source", str(s))
     assert code == 1 and "ep1 (Short 2)" in out["error"]
+
+
+FILE_MODE_WARNING = "Walker has words for this run; MetaTube 2.1 uses them only with the shared store"
+
+
+@pytest.mark.parametrize("words", ["ok", "none", None])
+def test_file_mode_warns_and_is_unchanged(tmp_path, capsys, monkeypatch, fake_walker, words):
+    """File mode (no store): update and upload take today's path; a usable Walker with words for the run only warns."""
+    from conftest import walker_doc
+
+    s = _walker_series(tmp_path)
+    run_id = walker_doc()["run"]
+    d = tmp_path / "_walker" / "myrepo" / "series" / "cube-gs" / "ep1" / "video" / "en" / run_id
+    d.mkdir(parents=True)
+    write(d, "cube-gs-ep1.yaml", SIDECAR + "video_id: abcdefghijk\n")
+    write(d, "cube-gs-ep1.mp4")
+    if words is not None:  # None: no walker, as every test starts
+        fake_walker(doc=walker_doc(words=words))
+    seen = []
+
+    def fake(args, profile=None):
+        seen.append(args)
+        return RunResult(["ytstudio", *args], 0, "preview", "")
+
+    monkeypatch.setattr(cli, "run_ytstudio", fake)
+    code, out = run(capsys, "update", str(d / "cube-gs-ep1.yaml"), "--source", str(s))
+    assert code == 0, out
+    assert seen == [["videos", "update", "--title", "Café — intro", "--", "abcdefghijk"]]
+    assert out.get("warnings") == ([FILE_MODE_WARNING] if words == "ok" else None)
+    assert set(out) - {"warnings"} == {"argv", "returncode", "stdout", "stderr", "studio_url"}
+
+    monkeypatch.setattr("metatube_helper.ytstudio.run_ytstudio", fake)
+    monkeypatch.setattr(cli, "list_channel_videos", lambda profile, limit=50: [])
+    code, out = run(capsys, "upload", str(d), "--source", str(s))
+    assert code == 0, out
+    assert out.get("warnings") == ([FILE_MODE_WARNING] if words == "ok" else None)
+    assert set(out) - {"warnings"} == {"plan", "results", "now_live", "audit_passed", "possible_duplicates"}

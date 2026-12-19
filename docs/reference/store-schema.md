@@ -1,6 +1,6 @@
 # The `metatube` schema: MetaTube's contract for the shared store
 
-Version: schema version 3, compat 2 (MetaTube 2.0.0). Design: Walker's
+Version: schema version 4, compat 2 (MetaTube 2.1.0). Design: Walker's
 `docs/design/specs/2026-12-11-shared-store-design.md` (section 5).
 
 The shared store is Walker's Postgres database and Azure Blob container. MetaTube writes the Postgres schema
@@ -61,7 +61,7 @@ also sets `compat`). Read it as `SELECT version, compat FROM metatube.schema_ver
 - A reader declares the least `version` it needs and the `compat` it was written for. It refuses when the schema is
   missing, older than it needs, or of another `compat`, and names the command to run (`metatube-helper store
   migrate`, or "update"). A newer schema of the same `compat` is fine: there is no upper bound. Everything on this
-  page is version 3, compat 2.
+  page is version 3, compat 2, except `publication.words` and its trigger, which are version 4.
 - MetaTube itself needs `version >=` the number of its migration files and `compat == 2`, and reads `walker` at
   `version >= 1`, `compat == 1`. A compat 1 store is "from before MetaTube 2.0's cutover": `store status` shows
   `usable: false`, `next_step: "run metatube-helper store migrate"` and exits 1. A MetaTube 0.7.1 refuses a compat 2
@@ -136,6 +136,7 @@ One row per post MetaTube keeps metadata for: an episode's cut or one of its Sho
 | `title`, `description` | text, null | The sidecar's, when it had them as strings. |
 | `tags` | text[], null | The sidecar's tags, when it had a list of strings. |
 | `platform_meta` | jsonb, not null, default `{}` | Every other sidecar key (below). |
+| `words` | text, not null, default `metatube` | Whose words the post publishes: `metatube` (MetaTube's drafts) or `walker` (Walker's `publish.yaml`, through `walker publish --json`); checked. Version 4. Not part of the sidecar. |
 | `metadata_updated_at` | timestamptz, not null | When the metadata was last written. |
 | `created_at` | timestamptz, not null | When the row was made. |
 
@@ -159,6 +160,13 @@ A draft (no post id) is free, except that an update giving it a status other tha
 id raises `metatube: draft <publication id> has no post id, so its status stays draft`; on insert the same rule is
 the constraint `publication_draft_iff_no_post`. `publication_no_truncate` (`BEFORE TRUNCATE`) refuses `metatube:
 publication cannot be truncated`.
+
+**Walker's words** (`metatube.publication_walker_words()`, `BEFORE UPDATE`, version 4). On a row whose `words` is
+`walker` before or after the update, a change to `title`, `description` or `tags` is refused with `metatube: post
+<post_id> publishes Walker's words; change them in Walker` (`(draft)` in place of a post id the row does not have
+yet), unless the transaction ran `SELECT set_config('metatube.words_writer', 'walker', true)` (only MetaTube's
+Walker path does). `platform_meta`, `status` and the `words` marker itself are not guarded by it; changing `words`
+alone writes no revision.
 
 Replacing a deleted post makes a new publication: in one transaction the old row goes to `removed` (first, which
 frees its key) and a row with the same key and metadata and the new `post_id` is inserted. A removed row keeps its
@@ -319,3 +327,8 @@ does not need it. The rules a reader of the file may rely on:
 A reader may rely on: the tables, columns, types, keys and uniqueness above; `''` never null in the identity; the
 trigger's rules; the version rule. MetaTube's own: the surrogate `id` values, and the inside of `sidecar` beyond
 MetaTube's sidecar schema (`skills/metatube/references/sidecar-schema.md`).
+
+## Changelog
+
+- Version 4 (MetaTube 2.1.0, migration 0004, compat stays 2): `publication.words` (`metatube` or `walker`, default
+  `metatube`, so every existing row keeps MetaTube's words) and the trigger `publication_walker_words`.

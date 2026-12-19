@@ -96,6 +96,12 @@ def _sqlstate_class(sqlstate: str | None) -> str:
 # `Key (video_id)=(X)`, or a composite key: `Key (platform, post_id)=(youtube, X)`
 _KEY_DETAIL = re.compile(r"Key \((?P<cols>[a-z_]+(?:, [a-z_]+)*)\)=\((?P<vals>[^)]*)\)")
 DRAFT_IFF_NO_POST = "a publication without a post id is a draft, and one with a post id is not"
+# The trigger publication_walker_words' refusal (0004_words.sql), after its "metatube: post <post_id> ".
+WALKER_WORDS_REFUSAL = "publishes Walker's words; change them in Walker"
+
+
+class WalkerWordsError(StoreError):
+    """The trigger refused a change to the title, description or tags of a row that publishes Walker's words."""
 
 
 def _key(detail: str) -> dict[str, str]:
@@ -130,7 +136,8 @@ def plain_error(e: Exception, profile: str | None = None) -> StoreError:
     if isinstance(e, pe.RaiseException):
         text = getattr(getattr(e, "diag", None), "message_primary", None) or ""
         if text.startswith("metatube: "):  # the guard trigger's own words: video ids only
-            return StoreError(text.removeprefix("metatube: "))
+            plain = text.removeprefix("metatube: ")
+            return WalkerWordsError(plain) if plain.endswith(WALKER_WORDS_REFUSAL) else StoreError(plain)
     return StoreError(f"the store refused the write ({_sqlstate_class(getattr(e, 'sqlstate', None))})")
 
 

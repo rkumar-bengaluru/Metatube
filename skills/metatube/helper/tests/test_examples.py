@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -68,9 +69,31 @@ def test_examples_discover_with_source(tmp_path, name):
     assert d.videos and all(v.has_source for v in d.videos) and d.fully_paired
 
 
-@pytest.mark.skipif(shutil.which("ytstudio") is None, reason="ytstudio not installed")
+# Looked up at import, before the autouse `no_real_walker` fixture takes every folder holding a `walker` off the PATH
+# (ytstudio and walker often share one, such as ~/.local/bin).
+YTSTUDIO = shutil.which("ytstudio")
+
+
+def _ytstudio_alone(into: Path) -> Path:
+    """A folder holding only `ytstudio` (a link to the installed one, else a copy of it), for the PATH."""
+    real = Path(YTSTUDIO).resolve()
+    into.mkdir()
+    target = into / Path(YTSTUDIO).name
+    try:
+        if os.name == "nt":
+            shutil.copy2(real, target)  # uv's ytstudio.exe finds its Python by an absolute path: a copy runs
+        else:
+            target.symlink_to(real)
+    except OSError as exc:
+        pytest.skip(f"ytstudio sits beside a walker on the PATH and could not be linked alone ({exc})")
+    return into
+
+
+@pytest.mark.skipif(YTSTUDIO is None, reason="ytstudio not installed")
 @pytest.mark.parametrize("name", FOLDERS)
-def test_ytstudio_dry_run_accepts_examples(tmp_path, name):
+def test_ytstudio_dry_run_accepts_examples(tmp_path, monkeypatch, name):
+    if shutil.which("ytstudio") is None:  # its folder also holds a walker: put ytstudio back on its own
+        monkeypatch.setenv("PATH", str(_ytstudio_alone(tmp_path / "_ytstudio")) + os.pathsep + os.environ["PATH"])
     folder = staged(tmp_path, name)
     r = run_ytstudio(["videos", "upload", str(folder)])
     output = r.stdout + r.stderr
