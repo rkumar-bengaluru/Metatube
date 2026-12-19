@@ -103,7 +103,7 @@ def test_failed_sign_in_message_has_no_secret(monkeypatch):
     assert "could not sign in" in str(e.value) and SECRET not in str(e.value)
 
 
-def test_other_azure_errors_redact_the_secret(monkeypatch):
+def test_other_azure_errors_redact_the_secret(monkeypatch, tmp_path):
     from azure.core.exceptions import HttpResponseError
 
     class Boom:
@@ -114,7 +114,7 @@ def test_other_azure_errors_redact_the_secret(monkeypatch):
     ok, reason = blobs.reachable(_settings())
     assert not ok and SECRET not in reason
     with pytest.raises(StoreError) as e:
-        blobs.AzureBlobs(_settings()).get("k", __import__("pathlib").Path("x"))
+        blobs.AzureBlobs(_settings()).get("k", tmp_path / "x")
     assert SECRET not in str(e.value)
 
 
