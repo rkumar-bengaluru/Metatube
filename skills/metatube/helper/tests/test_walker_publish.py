@@ -546,27 +546,27 @@ def _by(run=(), video=(), playlist=(), shorts=None) -> dict:
 def test_run_problem_blocks_video_and_shorts():
     w = _words(**_by(run=["the run is not saved"]))
     for item in ("video", 1, 2, "playlist"):
-        assert "the run is not saved" in wp.refusal(w, item)
-    assert wp.refusal(w, "video") == "not publishable: the run is not saved"
+        assert "the run is not saved" in wp.refusal(w, item, store_mode=True)
+    assert wp.refusal(w, "video", store_mode=True) == "not publishable: the run is not saved"
 
 
 def test_video_problem_blocks_only_video():
     w = _words(**_by(video=["title: YouTube rejects '<' and '>'", "description: too long"]))
-    assert wp.refusal(w, "video") == ("not publishable: title: YouTube rejects '<' and '>'\n"
+    assert wp.refusal(w, "video", store_mode=True) == ("not publishable: title: YouTube rejects '<' and '>'\n"
                                       "not publishable: description: too long")
-    assert wp.refusal(w, 1) is None and wp.refusal(w, 2) is None and wp.refusal(w, "playlist") is None
+    assert wp.refusal(w, 1, store_mode=True) is None and wp.refusal(w, 2, store_mode=True) is None and wp.refusal(w, "playlist", store_mode=True) is None
 
 
 def test_playlist_problem_blocks_only_playlist():
     w = _words(**_by(playlist=["the series has no description"]))
-    assert wp.refusal(w, "playlist") == "the playlist's words are not ready: the series has no description"
-    assert wp.refusal(w, "video") is None and wp.refusal(w, 1) is None
+    assert wp.refusal(w, "playlist", store_mode=True) == "the playlist's words are not ready: the series has no description"
+    assert wp.refusal(w, "video", store_mode=True) is None and wp.refusal(w, 1, store_mode=True) is None
 
 
 def test_short_problem_blocks_only_that_short():
     w = _words(**_by(shorts={"1": [], "2": ["Short 2 has no title"]}))
-    assert wp.refusal(w, 2) == "not publishable: Short 2 has no title"
-    assert wp.refusal(w, 1) is None and wp.refusal(w, "video") is None
+    assert wp.refusal(w, 2, store_mode=True) == "not publishable: Short 2 has no title"
+    assert wp.refusal(w, 1, store_mode=True) is None and wp.refusal(w, "video", store_mode=True) is None
     assert wp.item_problems(w, 2) == ["Short 2 has no title"]
 
 
@@ -582,39 +582,39 @@ def test_fallback_short_prefix_without_problems_by():
 
 def test_words_false_refuses_video_not_shorts():
     w = _words(approved={"words": False, "final": True})
-    assert wp.refusal(w, "video") == "the words (publish/en) are not approved: approve them in Walker Studio"
-    assert wp.refusal(w, 1) is None
+    assert wp.refusal(w, "video", store_mode=True) == "the words (publish/en) are not approved: approve them in Walker Studio"
+    assert wp.refusal(w, 1, store_mode=True) is None
 
 
 def test_final_false_refuses_video_and_shorts():
     w = _words(approved={"words": True, "final": False})
-    assert wp.refusal(w, "video") == "this run is not the approved final (final/en): approve it in Walker Studio"
-    assert wp.refusal(w, 2) == "the Shorts are approved with the final (final/en), which is not approved"
+    assert wp.refusal(w, "video", store_mode=True) == "this run is not the approved final (final/en): approve it in Walker Studio"
+    assert wp.refusal(w, 2, store_mode=True) == "the Shorts are approved with the final (final/en), which is not approved"
 
 
 def test_null_approvals_pass_when_store_read():
     w = _words(approved={"words": None, "final": None})
-    assert wp.refusal(w, "video") is None and wp.refusal(w, 1) is None
+    assert wp.refusal(w, "video", store_mode=True) is None and wp.refusal(w, 1, store_mode=True) is None
     no_store = _words(approved={"words": None, "final": None}, store={"configured": False, "read": False})
-    assert wp.refusal(no_store, "video") is None  # file mode, no store
+    assert wp.refusal(no_store, "video", store_mode=False) is None  # file mode, no store
 
 
 def test_null_approvals_refused_when_store_unread():
     w = _words(approved={"words": None, "final": None}, store={"configured": True, "read": False})
     for item in ("video", 1, "playlist"):
-        assert wp.refusal(w, item).startswith("Walker could not read the shared store")
+        assert wp.refusal(w, item, store_mode=True).startswith("Walker could not read the shared store")
 
 
 def test_no_cut_refuses_video():
     w = _words(cut=None)
-    assert wp.refusal(w, "video") == ("the cut (none) does not match Walker's record: "
+    assert wp.refusal(w, "video", store_mode=True) == ("the cut (none) does not match Walker's record: "
                                       f"walker fetch --run {RUN}, then try again")
-    assert wp.refusal(w, 1) is None
+    assert wp.refusal(w, 1, store_mode=True) is None
 
 
 def test_short_without_entry_refused():
     w = _words()
-    assert wp.refusal(w, 3) == "Walker has no words for Short 3"
+    assert wp.refusal(w, 3, store_mode=True) == "Walker has no words for Short 3"
     assert wp.item_words(w, 3) is None
 
 
@@ -622,20 +622,20 @@ def test_no_playlist_refused():
     doc = walker_doc()
     del doc["playlist"]
     w = wp.parse(doc, run=RUN, lang="en")
-    assert wp.refusal(w, "playlist") == "the playlist's words are not ready: Walker gave no playlist"
+    assert wp.refusal(w, "playlist", store_mode=True) == "the playlist's words are not ready: Walker gave no playlist"
     assert wp.item_words(w, "playlist") is None
 
 
 def test_warnings_never_refuse():
     w = _words(warnings=["the title is 80 characters", "Short 1 has 5 tags"])
     for item in ("video", 1, 2, "playlist"):
-        assert wp.refusal(w, item) is None
+        assert wp.refusal(w, item, store_mode=True) is None
 
 
 def test_unreadable_words_refuse_every_item():
     w = _words(words="unsaved", problems=[])
     for item in ("video", 1, "playlist"):
-        assert wp.refusal(w, item) == "Walker's words cannot be read (unsaved): Walker gave no reason"
+        assert wp.refusal(w, item, store_mode=True) == "Walker's words cannot be read (unsaved): Walker gave no reason"
 
 
 def test_item_words():
@@ -715,3 +715,63 @@ def test_unchanged_same():
 def test_unchanged_tags_order_matters():
     last = {**WORDS_EN, "tags": list(reversed(WORDS_EN["tags"]))}
     assert wp.unchanged(WORDS_EN, last) is False
+
+
+def test_store_not_configured_refuses_short_in_store_mode():
+    w = _words(store={"configured": False, "read": False})
+    assert wp.refusal(w, 1, store_mode=True) == wp.STORE_UNREAD
+    assert wp.refusal(w, 1, store_mode=False) is None
+
+
+def test_store_unread_refuses_in_file_mode_too():
+    w = _words(store={"configured": True, "read": False})
+    assert wp.refusal(w, "video", store_mode=False) == wp.STORE_UNREAD
+
+
+def test_sidecar_drops_a_past_publish_at_from_the_row():
+    from metatube_helper.schema import lint
+
+    row = {"privacy": "private", "category_id": "28", "publish_at": "2020-01-01T10:00:00+05:30"}
+    s = wp.build_sidecar(WORDS_EN, lang="en", row=row, defaults=DEFAULTS)
+    assert "publish_at" not in s
+    assert lint(s).ok
+    naive = wp.build_sidecar(WORDS_EN, lang="en", row={**row, "publish_at": "2099-01-01T10:00:00"}, defaults=DEFAULTS)
+    assert "publish_at" not in naive
+
+
+def test_sidecar_keeps_a_past_publish_at_flag_for_lint():
+    from metatube_helper.schema import lint
+
+    s = wp.build_sidecar(WORDS_EN, lang="en", row=None, defaults=DEFAULTS, publish_at="2020-01-01T10:00:00+00:00")
+    assert s["publish_at"] == "2020-01-01T10:00:00+00:00"
+    assert not lint(s).ok
+
+
+def test_ask_cached_failure_does_not_mask_another_run(tmp_path, fake_walker):
+    fake_walker(code=2, doc="", stderr="Error: no such run\n")
+    with pytest.raises(wp.WalkerPublishError, match="no such run"):
+        _ask(tmp_path, key=_key(run="20261217-090000"))
+    source = tmp_path / "AEVIS" / ".walker" / "series" / "s1"
+    fake_walker(doc=walker_doc())  # forgets the caches: put run A's failure back
+    wp._answers[(str(source / "ep1"), "en", "20261217-090000")] = wp.WalkerPublishError("Error: no such run")
+    words = wp.ask(wp.locate().cli, source=source, key=_key(), timeout=60)
+    assert words.run == RUN
+    with pytest.raises(wp.WalkerPublishError, match="no such run"):
+        wp.ask(wp.locate().cli, source=source, key=_key(run="20261217-090000"), timeout=60)
+
+
+def test_cached_failure_raised_as_a_copy(tmp_path, fake_walker):
+    fake_walker(code=2, doc="", stderr="Error: the store timed out\n")
+    with pytest.raises(wp.WalkerPublishError) as first:
+        _ask(tmp_path)
+    source = tmp_path / "AEVIS" / ".walker" / "series" / "s1"
+    with pytest.raises(wp.WalkerPublishError) as again:
+        wp.ask(wp.locate().cli, source=source, key=_key(), timeout=60)
+    assert again.value is not first.value and str(again.value) == str(first.value)
+
+
+def test_ask_exit_3_quotes_the_last_log_line(tmp_path, fake_walker):
+    fake_walker(code=3, doc="", stderr="Log: C:/old.log\nDoing: x\nLog: C:/x/walker.log\n")
+    with pytest.raises(wp.WalkerPublishError) as e:
+        _ask(tmp_path)
+    assert "C:/x/walker.log" in str(e.value) and "C:/old.log" not in str(e.value)

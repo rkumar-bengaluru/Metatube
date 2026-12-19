@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from metatube_helper.store.blobs import cache_dir
@@ -192,7 +193,7 @@ def ask(cli: WalkerCli, *, source: Path, key, timeout: float) -> Words:
             _answers[cache_key] = e
     got = _answers[cache_key]
     if isinstance(got, Exception):
-        raise got
+        raise type(got)(*got.args)  # a copy: the remembered one keeps its own traceback
     return got
 
 
@@ -203,7 +204,7 @@ def _ask(cli: WalkerCli, repo: Path, folder: Path, key, timeout: float) -> Words
         # A Walker bug: its message holds the exception's text (a Postgres message among them), never echoed.
         logs = [line for line in err.strip().splitlines() if line.startswith("Log: ")]
         raise WalkerPublishError("walker publish hit a bug; its traceback is in Walker's log:\n"
-                                 + ("\n".join(logs) or "(no log path on stderr)"))
+                                 + ("\n".join(logs[-1:]) or "(no log path on stderr)"))
     if code != 0:
         what = {1: "was aborted", 2: "refused"}.get(code, f"failed (exit {code})")
         tail = "\n".join(err.strip().splitlines()[-STDERR_LINES:]) or "(nothing on stderr)"
@@ -359,11 +360,11 @@ def item_problems(w: Words, item: str | int) -> list[str]:
     return [*run, *(shorts.get(item, []) if isinstance(item, int) else [])]
 
 
-def refusal(w: Words, item: str | int) -> str | None:
+def refusal(w: Words, item: str | int, *, store_mode: bool) -> str | None:
     """Why `item` ("video", "playlist" or a Short's number) cannot be sent with Walker's words (spec 5), or None.
     Warnings never refuse. The caller adds the prefix naming the episode, the language and the run, and checks the
     cut's sha256 and MetaTube's lint of the built sidecar."""
-    if w.store_configured and not w.store_read:
+    if (store_mode and not w.store_configured) or (w.store_configured and not w.store_read):
         return STORE_UNREAD  # approvals of null are "not gated" only once Walker read the store
     if w.words in UNREADABLE:
         return _unreadable(w)
@@ -415,7 +416,7 @@ def build_sidecar(words: dict, *, lang: str, row: dict | None, defaults: dict,
     def pick(k):
         return settings[k] if settings.get(k) is not None else defaults.get(k)
 
-    when = publish_at if publish_at is not None else settings.get("publish_at")
+    when = publish_at if publish_at is not None else _future(settings.get("publish_at"))
     code = youtube_language(lang)
     out = {"title": words["title"], "description": words["description"],
            "privacy": privacy if privacy is not None else pick("privacy")}
@@ -424,6 +425,20 @@ def build_sidecar(words: dict, *, lang: str, row: dict | None, defaults: dict,
     out.update({"tags": list(words["tags"]), "category_id": pick("category_id"), "default_language": code,
                 "default_audio_language": code, "made_for_kids": bool(pick("made_for_kids"))})
     return out
+
+
+def _future(when):
+    """The row's `publish_at` when it is still ahead; a past one (the video went live) or one that cannot be read is
+    dropped, so it never reaches lint as if Walker's words were wrong."""
+    if when is None:
+        return None
+    try:
+        at = when if isinstance(when, datetime) else datetime.fromisoformat(str(when))
+    except ValueError:
+        return None
+    if at.tzinfo is None or at <= datetime.now(UTC):
+        return None
+    return when
 
 
 def unchanged(new: dict, last: dict | None) -> bool:
