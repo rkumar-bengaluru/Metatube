@@ -608,3 +608,73 @@ def test_file_mode_warns_and_is_unchanged(tmp_path, capsys, monkeypatch, fake_wa
     assert code == 0, out
     assert out.get("warnings") == ([FILE_MODE_WARNING] if words == "ok" else None)
     assert set(out) - {"warnings"} == {"plan", "results", "now_live", "audit_passed", "possible_duplicates"}
+
+
+def _loose_series(tmp_path, monkeypatch):
+    """`_rendered_series`'s renders, its series folder moved out of any `.walker/` (the repo not in its path)."""
+    s, runs = _rendered_series(tmp_path, monkeypatch)
+    loose = tmp_path / "elsewhere" / "cube"
+    loose.parent.mkdir(parents=True)
+    s.rename(loose)
+    return loose, runs
+
+
+def test_match_and_quota_take_repo(tmp_path, capsys, monkeypatch):
+    from metatube_helper.match import ChannelVideo
+    s, _ = _loose_series(tmp_path, monkeypatch)
+    vids = [ChannelVideo("aaaaaaaaaaa", "cube gs ep1", "private", "2026-10-27")]
+    monkeypatch.setattr(cli, "list_channel_videos", lambda profile, limit=50: vids)
+    code, out = run(capsys, "match", str(s))
+    assert code == 1 and "repo name unknown" in out["error"]
+    code, out = run(capsys, "match", str(s), "--repo", "myrepo")
+    assert code == 0 and [m["status"] for m in out["matches"]] == ["matched", "missing"]
+    code, out = run(capsys, "quota", str(s), "--mode", "update", "--repo", "myrepo")
+    assert code == 0 and out["count"] == 2
+
+
+def test_match_relative_walker_folder(tmp_path, capsys, monkeypatch):
+    from metatube_helper.match import ChannelVideo
+    _rendered_series(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "list_channel_videos",
+                        lambda profile, limit=50: [ChannelVideo("aaaaaaaaaaa", "cube gs ep1", "private", "2026-10-27")])
+    monkeypatch.chdir(tmp_path / "myrepo" / ".walker")
+    code, out = run(capsys, "match", "series/cube")
+    assert code == 0 and out["matches"][0]["status"] == "matched"
+
+
+@pytest.fixture
+def store_mode(monkeypatch):
+    """Store mode without a store: every source has a context, and its manifest is empty."""
+    from metatube_helper.manifest import Manifest
+
+    monkeypatch.setattr(cli, "_store_ctx", lambda folder: object())
+    monkeypatch.setattr(cli, "_manifest", lambda folder, src, lang: Manifest())
+
+
+def test_store_mode_load_walker_relative_folder_and_repo(tmp_path, monkeypatch, store_mode):
+    single = tmp_path / "myrepo" / ".walker"
+    write_p(single / "walker.yaml", "format: walker/0.2\nproject: {name: X}\n")
+    monkeypatch.chdir(tmp_path / "myrepo")
+    src, _ = cli._load_walker(cli.Path(".walker"))
+    assert src.repo_name == "myrepo"
+    loose = tmp_path / "loose"
+    write_p(loose / "walker.yaml", "format: walker/0.2\nproject: {name: X}\n")
+    with pytest.raises(cli._SourceError, match="repo name unknown"):
+        cli._load_walker(loose)
+    assert cli._load_walker(loose, "myrepo")[0].repo_name == "myrepo"
+
+
+def test_export_after_takes_repo(tmp_path, monkeypatch):
+    from metatube_helper.store import transfer
+
+    loose = tmp_path / "loose"
+    write_p(loose / "walker.yaml", "format: walker/0.2\nproject: {name: X}\n")
+    seen = []
+    monkeypatch.setattr(transfer, "export", lambda ctx, folder, src, **kw: seen.append(src.repo_name) or folder)
+    assert "repo name unknown" in cli._export_after(None, loose)["export_error"]
+    assert cli._export_after(None, loose, repo="myrepo") == {"export": str(loose)} and seen == ["myrepo"]
+    monkeypatch.chdir(tmp_path)
+    write_p(tmp_path / "myrepo" / ".walker" / "walker.yaml", "format: walker/0.2\n")
+    monkeypatch.chdir(tmp_path / "myrepo")
+    cli._export_after(None, cli.Path(".walker"))
+    assert seen[-1] == "myrepo"

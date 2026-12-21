@@ -130,7 +130,7 @@ def cmd_auth_check(a: argparse.Namespace) -> int:
 
 def cmd_match(a: argparse.Namespace) -> int:
     try:
-        walker = _walker_states(Path(a.folder), a.lang)
+        walker = _walker_states(Path(a.folder), a.lang, a.repo)
     except _SourceError as exc:
         return _error(str(exc), exc.code)
     videos = walker_entries(walker[2]) if walker else discover(Path(a.folder)).videos
@@ -141,9 +141,9 @@ def cmd_match(a: argparse.Namespace) -> int:
     return _emit({"matches": match_videos(videos, channel)})
 
 
-def _source_holders(folder: Path, sidecar: Path, video_id: str) -> list[str]:
+def _source_holders(folder: Path, sidecar: Path, video_id: str, repo: str | None = None) -> list[str]:
     """Episodes of a Walker source, other than the one owning `sidecar`, that already hold `video_id`."""
-    walker = _walker_states(folder)
+    walker = _walker_states(folder, repo=repo)
     if walker is None:
         raise _SourceError(f"not a Walker series or single-video folder: {folder}", 2)
     src = walker[0]
@@ -204,9 +204,10 @@ def _mirror_warnings(a: argparse.Namespace) -> list[str]:
             "not the channel: of the source's metatube.yaml; pass --source SOURCE"]
 
 
-def _export_after(ctx, source: Path | None, src: WalkerSource | None = None, **kw) -> dict:
-    """After a change in store mode: export the source's metatube.yaml when the source is known. A failed export is
-    reported, never fatal: the store holds the change (a file export did not write is left untouched)."""
+def _export_after(ctx, source: Path | None, src: WalkerSource | None = None, repo: str | None = None, **kw) -> dict:
+    """After a change in store mode: export the source's metatube.yaml when the source is known (its repo from the
+    path, else `repo`). A failed export is reported, never fatal: the store holds the change (a file export did not
+    write is left untouched)."""
     if source is None:
         return {"export": "skipped: pass --source"}
     from metatube_helper.store.transfer import export
@@ -214,11 +215,17 @@ def _export_after(ctx, source: Path | None, src: WalkerSource | None = None, **k
     try:
         if src is None:
             src = load_source(Path(source))
+            src.repo_name = src.repo_name or repo
             if src.repo_name is None:
-                raise StoreError(f"repo name unknown for {source}")
+                raise StoreError(f"repo name unknown for {source}; pass --repo <name Walker uses under ~/.walker>")
         return {"export": str(export(ctx, Path(source), src, **kw))}
     except (StoreError, OSError) as exc:
         return {"export_error": str(exc) if isinstance(exc, StoreError) else f"{type(exc).__name__}: {exc}"}
+
+
+def _export_source(ctx, a: argparse.Namespace) -> dict:
+    """`_export_after` for a command's --source and --repo."""
+    return _export_after(ctx, _source_arg(a), repo=getattr(a, "repo", None))
 
 
 def _source_arg(a: argparse.Namespace) -> Path | None:
@@ -244,7 +251,7 @@ def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
                 set_row_video_id(ctx, key, ctx.channel, video_id, replace_old=old,
                                  file=_mirror_file(a, sidecar, ctx.channel))
                 return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": ctx.channel,
-                              "warnings": _mirror_warnings(a), **_export_after(ctx, _source_arg(a))})
+                              "warnings": _mirror_warnings(a), **_export_source(ctx, a)})
         channel = live_channel(profile).channel_id  # a new id goes to the row of the channel it was uploaded to
         walker = _hand_upload_row(a, key, ctx, channel)
         if isinstance(walker, int):
@@ -265,7 +272,7 @@ def _set_video_id_store(a: argparse.Namespace, sidecar: Path, key, ctx) -> int:
         return _error(str(exc))
     warnings = _mirror_warnings(a) + walker.pop("_warnings", [])
     return _emit({"sidecar": a.sidecar, "video_id": video_id, "channel": channel, **walker, "warnings": warnings,
-                  **_export_after(ctx, _source_arg(a))})
+                  **_export_source(ctx, a)})
 
 
 def _hand_upload_row(a: argparse.Namespace, key, ctx, channel: str) -> dict | int:
@@ -326,7 +333,7 @@ def cmd_set_video_id(a: argparse.Namespace) -> int:
         holders = [v.stem for v in discover(sidecar.parent).videos
                    if v.video_id == video_id and v.sidecar != sidecar]
         if a.source:
-            holders += _source_holders(Path(a.source), sidecar, video_id)
+            holders += _source_holders(Path(a.source), sidecar, video_id, a.repo)
         if holders:
             return _error(f"video {video_id} is already assigned to {', '.join(holders)}")
         old = load_sidecar(sidecar).get("video_id")
@@ -373,7 +380,7 @@ def _write_sidecar_store(a: argparse.Namespace, target: Path, key, ctx) -> int:
         return _error(str(exc))
     return _emit({"sidecar": str(target), "written": True,
                   "warnings": result.warnings + _lang_warnings(target, data) + _mirror_warnings(a),
-                  "channel": channel, "file_written": file is not None, **_export_after(ctx, _source_arg(a))})
+                  "channel": channel, "file_written": file is not None, **_export_source(ctx, a)})
 
 
 def cmd_write_sidecar(a: argparse.Namespace) -> int:
@@ -913,7 +920,7 @@ def _upload_send(a: argparse.Namespace, key, ctx, *, channel: str, base: dict, w
                           f"in {kept}; run set-video-id {target_yaml} {got} --source {a.source or '<source>'}", code)
     payload.update(results=[r], video_id=new_id, skipped_live=False)
     if new_id:
-        payload.update(_export_after(ctx, _source_arg(a)))
+        payload.update(_export_source(ctx, a))
     return _emit(payload, r.returncode)
 
 
@@ -977,7 +984,7 @@ def _walker_quota(a: argparse.Namespace, src: WalkerSource, m: Manifest, states:
 
 def cmd_quota(a: argparse.Namespace) -> int:
     try:
-        walker = _walker_states(Path(a.folder), a.lang)
+        walker = _walker_states(Path(a.folder), a.lang, a.repo)
     except _SourceError as exc:
         return _error(str(exc), exc.code)
     if walker:
@@ -1106,11 +1113,12 @@ def _load_walker(folder: Path, repo: str | None = None, lang: str = "en") -> tup
     return src, m
 
 
-def _walker_states(folder: Path, lang: str = "en") -> tuple[WalkerSource, Manifest, list[EpisodeState]] | None:
+def _walker_states(folder: Path, lang: str = "en",
+                   repo: str | None = None) -> tuple[WalkerSource, Manifest, list[EpisodeState]] | None:
     """Resolve a Walker source in one language for the v1 subcommands; None for a plain folder. Raises _SourceError."""
     if folder.is_dir() and detect(folder) == "plain":
         return None
-    src, m = _load_walker(folder, lang=lang)
+    src, m = _load_walker(folder, repo, lang)
     return src, m, _resolve(folder, src, m, lang)
 
 
@@ -1868,14 +1876,17 @@ def _parser() -> argparse.ArgumentParser:
     s = leaf(sub, "lint"); s.add_argument("path"); s.set_defaults(fn=cmd_lint)
     s = leaf(sub, "auth-check"); s.set_defaults(fn=cmd_auth_check)
     s = leaf(sub, "match"); s.add_argument("folder"); s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--repo", default=None, help="the name Walker uses under ~/.walker, when the path does not say")
     _lang_arg(s); s.set_defaults(fn=cmd_match)
     s = leaf(sub, "set-video-id"); s.add_argument("sidecar"); s.add_argument("ref")
     s.add_argument("--replace-deleted", action="store_true"); s.add_argument("--source", default=None)
+    s.add_argument("--repo", default=None, help="the name Walker uses under ~/.walker, when the path does not say")
     s.set_defaults(fn=cmd_set_video_id)
     s = leaf(sub, "write-sidecar"); s.add_argument("sidecar")
     s.add_argument("--from", dest="draft", required=True)
     s.add_argument("--source", default=None, help="store mode: the Walker source (its metatube.yaml's channel:)")
     s.add_argument("--channel", default=None, help="store mode: the channel this sidecar is for (UC...)")
+    s.add_argument("--repo", default=None, help="the name Walker uses under ~/.walker, when the path does not say")
     s.set_defaults(fn=cmd_write_sidecar)
     s = leaf(sub, "update"); s.add_argument("sidecar"); s.add_argument("--execute", action="store_true")
     s.add_argument("--source", default=None, help="store mode: the Walker source, exported after the change")
@@ -1883,6 +1894,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="store mode: send Walker's words for this live video and publish them from now on")
     s.add_argument("--resend", action="store_true",
                    help="store mode, Walker's words: send all three fields even when they are what was last sent")
+    s.add_argument("--repo", default=None, help="the name Walker uses under ~/.walker, when the path does not say")
     s.set_defaults(fn=cmd_update)
     s = leaf(sub, "upload"); s.add_argument("folder"); s.add_argument("--execute", action="store_true")
     s.add_argument("--max", type=int, default=None)
@@ -1891,9 +1903,12 @@ def _parser() -> argparse.ArgumentParser:
                    help="store mode, Walker's words: this upload's privacy (else the draft row's, else the default)")
     s.add_argument("--publish-at", dest="publish_at", default=None,
                    help="store mode, Walker's words: this upload's publish_at (ISO 8601 with a timezone)")
+    s.add_argument("--repo", default=None, help="the name Walker uses under ~/.walker, when the path does not say")
     s.set_defaults(fn=cmd_upload)
     s = leaf(sub, "quota"); s.add_argument("folder")
-    s.add_argument("--mode", choices=["update", "upload"], required=True); _lang_arg(s); s.set_defaults(fn=cmd_quota)
+    s.add_argument("--mode", choices=["update", "upload"], required=True); _lang_arg(s)
+    s.add_argument("--repo", default=None, help="the name Walker uses under ~/.walker, when the path does not say")
+    s.set_defaults(fn=cmd_quota)
     s = sub.add_parser("config"); cs = s.add_subparsers(dest="action", required=True)
     leaf(cs, "show").set_defaults(fn=cmd_config)
     c = leaf(cs, "set"); c.add_argument("key"); c.add_argument("value"); c.set_defaults(fn=cmd_config)
