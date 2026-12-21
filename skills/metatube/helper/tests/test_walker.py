@@ -134,3 +134,15 @@ def test_choose_run_falls_back_to_mtime(tmp_path):
     cands, _ = walker.find_runs(root, "s")
     assert walker.choose_run(cands).run_id == "b"
     assert sorted(walker.odd_run_ids(cands)) == ["a", "b"]
+
+
+def test_repo_name_from_a_relative_walker_folder(tmp_path, monkeypatch):
+    single = tmp_path / "myrepo" / ".walker"
+    _write(single / "walker.yaml", "format: walker/0.2\nproject: {name: X}\n")
+    monkeypatch.chdir(tmp_path / "myrepo")
+    assert walker.load_source(Path(".walker")).repo_name == "myrepo"
+    monkeypatch.chdir(single)
+    assert walker.load_source(Path(".")).repo_name == "myrepo"
+    s = _series(tmp_path)
+    monkeypatch.chdir(s / "ep1")
+    assert walker.load_source(Path("..")).repo_name == "myrepo"

@@ -113,6 +113,7 @@ def detect(folder: Path) -> Literal["series", "single", "episode", "plain"]:
 
 
 def _repo_name(folder: Path) -> str | None:
+    folder = folder.resolve()  # a relative `.walker` has no parent name to read
     if folder.name == ".walker":
         return folder.parent.name or None
     if folder.parent.name == "series" and folder.parent.parent.name == ".walker":
