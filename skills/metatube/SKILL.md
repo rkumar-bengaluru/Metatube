@@ -47,8 +47,8 @@ Every subcommand takes `--profile PROFILE` (a ytstudio profile; default: `config
 Shared store (see **Shared store**): `store status`, `store migrate`, `store import SOURCE [--channel C] [--execute]`,
 `store export SOURCE`, `pin SOURCE EPISODE RUN_ID [--lang L]`, `channel list`, `channel register` (the profile's channel),
 `analytics fetch SOURCE [--days N] [--lang L]` (also `analytics SOURCE`), `analytics report SOURCE [--channel C]
-[--lang L]`; `write-sidecar`, `set-video-id`, `update` and `upload` take `--source SOURCE` there, and with `match`
-and `quota` take `--repo NAME` when the source's path does not name the repo.
+[--lang L]`; `write-sidecar`, `set-video-id`, `update` and `upload` take `--source SOURCE` there, and with `match`,
+`quota`, `walker-sync` and the three playlist commands take `--repo NAME` when the source's path does not name the repo.
 Walker's words (see **Walker's words**): `update SIDECAR --source SOURCE [--adopt-walker-words] [--resend]`,
 `upload FOLDER --source SOURCE [--privacy P] [--publish-at T]`, `playlist-draft SOURCE --walker [--lang L]`.
 For Walker sources: `walker-status SOURCE [--repo NAME]`, `walker-sync SOURCE`,
@@ -299,8 +299,8 @@ First `walker-status FOLDER`. Not a Walker source → **Plain folder**; otherwis
 1. `walker-status SOURCE`. On `repo name unknown`, ask the user once for the name Walker uses for the
    repo under its home (the folder under `~/.walker`) and re-run with `--repo NAME`. It's saved in
    `metatube.yaml`, so later runs don't need it. In store mode nothing is saved: pass the same `--repo NAME` to
-   `match`, `quota`, `write-sidecar`, `set-video-id`, `update` and `upload` (else their export says
-   `repo name unknown`). A source inside the repo's `.walker/` never needs it, relative paths included.
+   `match`, `quota`, `write-sidecar`, `set-video-id`, `update`, `upload`, `walker-sync`, `playlist-draft`, `playlist` and
+   `playlist-adopt` (else they say `repo name unknown`). A source inside the repo's `.walker/` never needs it, relative paths included.
 2. Show the episode table: episode, status, chosen run and video path (`run.video`), newer render
    (`newer_run`), `video_id`, and any `warnings` (odd run ids). By status:
    - `ready`: rendered, not on YouTube yet → draft it.

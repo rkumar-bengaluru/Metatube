@@ -88,7 +88,8 @@ def run_ytstudio_python(script: str, args: list[str], profile: str | None = None
     if py is None:
         return RunResult([script, *args], 127, "", "ytstudio's Python not found (uv tool dir)")
     argv = [str(py), str(Path(__file__).parent / script), *args]
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    # PYTHONSAFEPATH: keep the script's folder off sys.path, where this module would shadow ytstudio's package.
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONSAFEPATH": "1"}
     if profile:
         env["YTSTUDIO_PROFILE"] = profile
     try:
