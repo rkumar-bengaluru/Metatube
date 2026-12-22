@@ -248,3 +248,21 @@ def test_yt_channel_main_reports_errors(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "ytstudio.services", services)
     assert yt_channel.main([]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "PermissionError: Not authenticated"}
+
+
+def test_ytstudio_scripts_do_not_import_the_helpers_own_ytstudio(monkeypatch):
+    """The scripts sit beside the helper's ytstudio.py: run by path, Python would import that file as `ytstudio`."""
+    import importlib.util
+    import subprocess
+    import sys
+    if importlib.util.find_spec("ytstudio") is not None:
+        pytest.skip("ytstudio is importable here; the error below needs it absent")
+    def run_for_real(argv, **kw):  # the helper's own Python, which has no ytstudio: YouTube is never reached
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=kw["env"])
+        out, err = p.communicate()
+        return types.SimpleNamespace(returncode=p.returncode, stdout=out, stderr=err)
+
+    monkeypatch.setattr(ytstudio, "ytstudio_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(ytstudio.subprocess, "run", run_for_real)
+    r = ytstudio.run_ytstudio_python("yt_channel.py", [], "work")
+    assert "No module named 'ytstudio'" in r.stdout, r.stdout
